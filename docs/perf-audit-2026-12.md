@@ -394,26 +394,29 @@ Browser bench (before = build with fixes 1, 4, 5 and 7; 3 runs, median):
 | Import ready | 1.24 -> 0.85 s | 10.4 -> 7.05 s | 23.4 -> 14.0 s |
 | Renderer RSS peak during import | 375 -> 204 MB | 1 702 -> 371 MB | 3 139 -> 429 MB |
 | Renderer RSS after import | 375 -> 211 MB | 1 721 -> 341 MB | 2 664 -> 428 MB |
-| Worker JS heap after import (used / typed-array storage) | n/m -> 4.0 / 17 MB | n/m -> 0.9 / 107 MB | n/m -> 0.9 / 214 MB |
-| Worker JS heap with 8 signals plotted | n/m -> 7.2 / 18 MB | n/m -> 1.0 / 120 MB | n/m -> 8.7 / 239 MB |
+| Worker JS heap after import (used / typed-array storage) | 129 / 2 -> 4.0 / 17 MB | 1 386 / 19 -> 0.9 / 107 MB | 1 667 / 38 -> 0.9 / 214 MB |
+| Worker JS heap with 8 signals plotted | 134 / 2 -> 7.2 / 18 MB | 1 408 / 19 -> 1.0 / 120 MB | 1 708 / 38 -> 8.7 / 239 MB |
 | Add signal (median of 8 / slowest of 8) | 31 / 34 -> 30 / 36 ms | 114 / 114 -> 47 / 150 ms | 211 / 230 -> 97 / 256 ms |
 | Remove signal | 14 -> 14 ms | 23 -> 24 ms | 49 -> 49 ms |
 | Zoom in / zoom out / pan refresh | 137 / 136 / 136 -> 151 / 153 / 142 ms | 515 / 504 / 510 -> 134 / 132 / 132 ms | 1 055 / 1 053 / 1 049 -> 135 / 133 / 133 ms |
 | Wheel burst settle / worst frame | 343 / 17 -> 338 / 17 ms | 240 / 33 -> 367 / 33 ms | 668 / 33 -> 374 / 33 ms |
 | Longest main-thread task during import | 78 -> 60 ms | 70 -> 60 ms | 102 -> 59 ms |
 
-n/m: not measured. The worker heap is read through a browser-level CDP
-session (`Runtime.getHeapUsage` on the worker target), added to
-`browser_bench.py` with this fix; typed-array storage sits outside V8's
-`usedSize`, so both are shown. The slowest add is the first one of the
+The worker heap is read through a browser-level CDP session
+(`Runtime.getHeapUsage` on the worker target), added to `browser_bench.py`
+with this fix; typed-array storage sits outside V8's `usedSize`, so both
+are shown. The worker heap "before" values come from 3 extra runs of the
+previous build (`4dccdce`) with the new bench; in those runs import ready
+was 1.31 / 11.9 / 27.1 s and zoom in 136 / 529 / 1 050 ms, close to the
+table's before column. The slowest add is the first one of the
 run: it also builds the per-id frame index. At 200 MiB it is 26 ms slower
 than before (230 -> 256 ms); the 7 others are faster. Zoom/pan refresh at 100-200 MiB
 is now at the 10 MiB level (debounce plus a few ms of series work), so
 hotspot 4 is gone for the PWA without fix 3. Wheel burst settle at 100 MiB
 rose from 240 to 367 ms; the 10 and 200 MiB values did not, and it was not
 attributed. Against the job targets at 200 MiB: import completes in 3 of 3
-runs, worker JS heap 0.9 MB used plus 214 MB typed arrays (target: well
-under 1.5 GB), add signal 97 ms median and 256 ms slowest (target: under
+runs, worker JS heap 0.9 MB used plus 214 MB typed arrays, against
+1 667 MB used before (target: well under 1.5 GB), add signal 97 ms median and 256 ms slowest (target: under
 1 s). The read and parse phase (hotspot 7, fix 6) is now most of the
 import time.
 
