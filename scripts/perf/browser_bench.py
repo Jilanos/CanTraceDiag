@@ -239,7 +239,8 @@ TOGGLE_JS = """async ([label, on]) => {
 STEP_JS = """async ([kind, arg]) => {
   const p = window.__perf, c = window.__ctd, st = c.state;
   const canvas = document.getElementById('plot');
-  const ref = st.selected[0] && st.selected[0].t;
+  // Refresh ends when every plotted signal holds its refetched series.
+  const refs = st.selected.map((e) => e.t);
   const t0 = performance.now();
   if (kind === 'wheel') {
     const r = canvas.getBoundingClientRect();
@@ -250,7 +251,7 @@ STEP_JS = """async ([kind, arg]) => {
     c.setView(a + d, b + d, { preserveSpan: true });
   }
   const tSync = performance.now();          // synchronous re-render on old data
-  await p.until(() => st.selected[0].t !== ref);
+  await p.until(() => st.selected.every((e, i) => e.t !== refs[i]));
   await new Promise((r) => setTimeout(r, 0));
   const t1 = await p.frame();               // refetched series painted
   // pure re-render cost with the refreshed data
@@ -270,14 +271,14 @@ BURST_JS = """async ([deltas, gapMs]) => {
   const frames = []; let run = true;
   const loop = (ts) => { frames.push(ts); if (run) requestAnimationFrame(loop); };
   requestAnimationFrame(loop);
-  const ref = st.selected[0].t;
+  const refs = st.selected.map((e) => e.t);
   const t0 = performance.now();
   for (const d of deltas) {
     canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: d, clientX: r.left + r.width / 2,
       clientY: r.top + r.height / 2, bubbles: true, cancelable: true }));
     await new Promise((res) => setTimeout(res, gapMs));
   }
-  await p.until(() => st.selected[0].t !== ref);
+  await p.until(() => st.selected.every((e, i) => e.t !== refs[i]));
   const t1 = await p.frame(); await p.frame();
   run = false;
   const iv = frames.slice(1).map((t, i) => t - frames[i]).sort((a, b) => a - b);

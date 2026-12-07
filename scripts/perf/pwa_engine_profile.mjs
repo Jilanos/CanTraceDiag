@@ -66,6 +66,20 @@ await time("series_1_signal_full_cached", () => backend.series(...sigs[0], { max
 await time("series_8_signals_full", () => sigs.forEach((s) => backend.series(...s, { maxPoints: 3200 })));
 await time("series_8_signals_1pct_window", () => sigs.forEach((s) => backend.series(...s, {
   start: bounds.start_s + span * 0.5, end: bounds.start_s + span * 0.51, maxPoints: 3200 })));
+// Cached columns: the cost a zoom/pan step pays (3 calls each, median).
+const median3 = async (label, fn) => {
+  const runs = [];
+  for (let r = 0; r < 3; r += 1) {
+    const t0 = performance.now();
+    await fn();
+    runs.push(performance.now() - t0);
+  }
+  out.phases_ms[label] = Math.round(runs.sort((a, b) => a - b)[1] * 10) / 10;
+};
+for (const [label, frac] of [["full", 1], ["10pct", 0.1], ["1pct", 0.01]]) {
+  await median3(`series_8_signals_${label}_cached`, () => sigs.forEach((s) => backend.series(...s, {
+    start: bounds.start_s + span * (0.5 - frac / 2), end: bounds.start_s + span * (0.5 + frac / 2), maxPoints: 3200 })));
+}
 await time("cursors_8_signals", () => backend.cursors(sigs.map(([message, signal]) => ({ message, signal })), bounds.start_s + span / 3, null));
 await time("signal_stats_1", () => backend.signalStats(...sigs[0], bounds.start_s, bounds.end_s));
 heap("after_8_signals");

@@ -478,6 +478,60 @@ typed-array storage differences at 10 and 100 MiB are not attributed
 (old column buffers not yet collected is a possible cause, not
 verified).
 
+### Fix 3: per-signal series index with min/max levels
+
+`src/store.ts`: on the first series request of a signal, the store builds
+an index of its decoded column: the finite numeric samples in the former
+filter-then-stable-sort order, as `Float64Array` time and value plus the
+sample number, and levels of first-minimum / first-maximum positions per
+block of 32 samples, then per 32 blocks, and so on. A series request finds
+its window by two binary searches and reads each bucket's extrema from the
+levels (partial blocks scanned), so it touches only the visible window.
+The bucket boundaries, tie rules (first minimum, first maximum) and output
+order are those of the former scan. The former scan stays as the fallback
+for a column with a non-finite timestamp, a bound that compares as NaN, or
+a window that holds no finite numeric sample (text or non-finite values,
+which the former code returned as is). `tests/series-index.test.ts`
+compares the index with the scan on 9 column shapes (ordered and unordered
+time, equal timestamps, text and non-finite values, -0, up to 70 000
+samples, 3 levels) over about 7 000 window and point-budget pairs; two
+deliberate tie-rule bugs make it fail. On the 10 MiB perf trace, 400
+signals x 12 nested windows give identical answers on both paths.
+
+Engine, Node, ASC 200 MiB, 8 signals with cached columns, 3 runs of 3 calls,
+median:
+
+| `/api/series` x 8 | Before | After |
+| --- | ---: | ---: |
+| Full range | 49.0 ms | 5.9 ms |
+| 10 % window | 28.7 ms | 1.4 ms |
+| 1 % window | 26.6 ms | 0.1 ms |
+
+Bench correction: the zoom, pan and wheel-burst steps of `browser_bench.py`
+waited only for the first plotted signal to change, so the refresh value
+stopped before the 7 other series landed and before the final repaint.
+They now wait for every plotted signal, as the definition above states.
+The table uses the corrected bench for both columns. Values in the earlier
+sections were taken with the former bench; at 100-200 MiB they are lower
+than the corrected metric by 25-50 ms (HEAD build, same day: zoom in at
+200 MiB 133 ms with the former bench, 186 ms with the corrected one).
+
+Browser bench (before = `b677e24`, the build with fixes 1, 2, 4, 5, 6, 7;
+corrected bench; 3 runs, median):
+
+| Metric | 10 MiB before -> after | 100 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- | --- |
+| Zoom in / zoom out / pan refresh | 153 / 152 / 142 -> 149 / 151 / 142 ms | 172 / 174 / 165 -> 161 / 162 / 150 ms | 186 / 190 / 180 -> 162 / 163 / 162 ms |
+| Wheel burst settle / worst frame | 339 / 17 -> 339 / 17 ms | 371 / 33 -> 363 / 33 ms | 420 / 33 -> 388 / 33 ms |
+| Add / remove signal (median) | 30 / 14 -> 30 / 13 ms | 47 / 24 -> 47 / 25 ms | 97 / 49 -> 97 / 49 ms |
+
+Zoom/pan refresh at 100 and 200 MiB is now at the 10 MiB level: the
+120 ms debounce plus about two frames (the repaint of 8 bands of ~2 000
+points each in software raster). The series request is no longer a visible
+part of it. Add signal is unchanged: the first request of a signal still
+decodes its column. In Node the first request of one signal at 200 MiB
+(decode plus index build) took 201 ms before and 195 to 200 ms after.
+
 ### Server wheel-burst stall at 1 GiB: attributed, not fixed
 
 Reproduced at the current branch (server mode, ASC 1 GiB, 8 signals,

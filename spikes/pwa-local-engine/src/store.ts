@@ -17,7 +17,25 @@ type SignalColumn = {
   units: Array<string | null>;
   /** Timestamps finite and non-decreasing: the stable sort is the identity. */
   ordered: boolean;
+  /** Series index, built on the first series request (undefined: not built,
+   * null: a timestamp is not finite, series requests scan). */
+  seriesIndex?: SeriesIndex | null;
 };
+
+/* The samples a series request may return, in the former filter-then-stable-
+ * sort order: position p is the p-th finite numeric sample by time. `t` is
+ * non-decreasing, so a window is two binary searches. `levels[0]` holds, per
+ * block of LEVEL_FANOUT positions, the position of the first minimum and of
+ * the first maximum; each further level does the same over the blocks below,
+ * so a bucket's extrema cost O(LEVEL_FANOUT x levels) instead of a scan. */
+type SeriesIndex = {
+  sample: Uint32Array;
+  t: Float64Array;
+  v: Float64Array;
+  levels: Array<{ min: Uint32Array; max: Uint32Array }>;
+};
+
+const LEVEL_FANOUT = 32;
 
 type SampleRef = { col: SignalColumn; k: number };
 
@@ -212,6 +230,26 @@ export class LocalTraceStore {
     options: { start?: number; end?: number; maxPoints?: number } = {},
   ): { t: number[]; v: (number | string)[]; unit: string | null; downsampled: boolean } {
     const col = this.column(message, signal);
+    const { start, end } = options;
+    const index = seriesIndexOf(col);
+    // A bound that compares as NaN keeps every comparison false: the scan.
+    if (index && comparableBound(start) && comparableBound(end)) {
+      const n = index.t.length;
+      const lo = start === undefined ? 0 : lowerBoundTime(index.t, start, 0, n);
+      const hi = Math.max(lo, end === undefined ? n : upperBoundTime(index.t, end, 0, n));
+      // No numeric sample in the window: the scan decides (empty window, or
+      // text and non-finite values that the former code returned as is).
+      if (hi > lo) return indexedSeries(col, index, lo, hi, options.maxPoints);
+    }
+    return this.scanSeries(col, options);
+  }
+
+  /* The former series algorithm: every sample filtered, sorted and
+   * downsampled. Kept for columns the index does not cover. */
+  private scanSeries(
+    col: SignalColumn,
+    options: { start?: number; end?: number; maxPoints?: number },
+  ): { t: number[]; v: (number | string)[]; unit: string | null; downsampled: boolean } {
     let rows = sortedByTime(col, allIndexes(col));
     if (options.start !== undefined) rows = rows.filter((k) => col.t[k] >= options.start!);
     if (options.end !== undefined) rows = rows.filter((k) => col.t[k] <= options.end!);
@@ -912,4 +950,162 @@ function minMaxDownsample(col: SignalColumn, rows: number[], maxPoints: number):
     }
   }
   return out.slice(0, maxPoints).sort((a, b) => col.t[a] - col.t[b]);
+}
+
+/* The series index of a column, built once (null when a timestamp is not
+ * finite: the former sort order is then not well defined, the scan applies). */
+function seriesIndexOf(col: SignalColumn): SeriesIndex | null {
+  if (col.seriesIndex !== undefined) return col.seriesIndex;
+  const size = col.t.length;
+  for (let k = 0; k < size; k += 1) {
+    if (!Number.isFinite(col.t[k])) return (col.seriesIndex = null);
+  }
+  let order: ArrayLike<number> | null = null;
+  if (!col.ordered) order = Uint32Array.from(allIndexes(col).sort((a, b) => col.t[a] - col.t[b]));
+  const values = col.v;
+  let count = 0;
+  for (let p = 0; p < size; p += 1) {
+    const value = values[order ? order[p] : p];
+    if (typeof value === "number" && Number.isFinite(value)) count += 1;
+  }
+  const sample = new Uint32Array(count);
+  const t = new Float64Array(count);
+  const v = new Float64Array(count);
+  let n = 0;
+  for (let p = 0; p < size; p += 1) {
+    const k = order ? order[p] : p;
+    const value = values[k];
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    sample[n] = k;
+    t[n] = col.t[k];
+    v[n] = value;
+    n += 1;
+  }
+  const levels: SeriesIndex["levels"] = [];
+  let width = count;
+  let below: { min: Uint32Array; max: Uint32Array } | null = null;
+  while (width > LEVEL_FANOUT) {
+    const blocks = Math.ceil(width / LEVEL_FANOUT);
+    const min = new Uint32Array(blocks);
+    const max = new Uint32Array(blocks);
+    for (let b = 0; b < blocks; b += 1) {
+      const from = b * LEVEL_FANOUT;
+      const to = Math.min(width, from + LEVEL_FANOUT);
+      let lo = below ? below.min[from] : from;
+      let hi = below ? below.max[from] : from;
+      for (let q = from + 1; q < to; q += 1) {
+        const pMin = below ? below.min[q] : q;
+        const pMax = below ? below.max[q] : q;
+        // Blocks are scanned left to right: strict comparisons keep the first.
+        if (v[pMin] < v[lo]) lo = pMin;
+        if (v[pMax] > v[hi]) hi = pMax;
+      }
+      min[b] = lo;
+      max[b] = hi;
+    }
+    levels.push({ min, max });
+    below = levels[levels.length - 1];
+    width = blocks;
+  }
+  return (col.seriesIndex = { sample, t, v, levels });
+}
+
+/* Positions of the first minimum and the first maximum of index.v over
+ * [from, to) (to > from): partial blocks scanned at each level, whole blocks
+ * read from the level above. Ties go to the smaller position, as the
+ * left-to-right scan with strict comparisons did. */
+function rangeExtrema(index: SeriesIndex, from: number, to: number): [number, number] {
+  const v = index.v;
+  let lo = from;
+  let hi = from;
+  const take = (pMin: number, pMax: number): void => {
+    if (v[pMin] < v[lo] || (v[pMin] === v[lo] && pMin < lo)) lo = pMin;
+    if (v[pMax] > v[hi] || (v[pMax] === v[hi] && pMax < hi)) hi = pMax;
+  };
+  let a = from;
+  let b = to;
+  let level = -1;
+  while (a < b) {
+    const mins = level < 0 ? null : index.levels[level].min;
+    const maxs = level < 0 ? null : index.levels[level].max;
+    const next = level + 1 < index.levels.length;
+    if (!next || b - a < 2 * LEVEL_FANOUT) {
+      for (let q = a; q < b; q += 1) take(mins ? mins[q] : q, maxs ? maxs[q] : q);
+      break;
+    }
+    while (a < b && a % LEVEL_FANOUT !== 0) {
+      take(mins ? mins[a] : a, maxs ? maxs[a] : a);
+      a += 1;
+    }
+    while (b > a && b % LEVEL_FANOUT !== 0) {
+      b -= 1;
+      take(mins ? mins[b] : b, maxs ? maxs[b] : b);
+    }
+    a /= LEVEL_FANOUT;
+    b /= LEVEL_FANOUT;
+    level += 1;
+  }
+  return [lo, hi];
+}
+
+/* signalSeries over index positions [lo, hi) (hi > lo): the scan's result,
+ * bucket for bucket, without touching samples outside the window. */
+function indexedSeries(
+  col: SignalColumn,
+  index: SeriesIndex,
+  lo: number,
+  hi: number,
+  maxPointsOption: number | undefined,
+): { t: number[]; v: (number | string)[]; unit: string | null; downsampled: boolean } {
+  const length = hi - lo;
+  const maxPoints = Math.max(2, maxPointsOption ?? 4_000);
+  const downsampled = length > maxPoints;
+  let rows: number[];
+  if (!downsampled) {
+    rows = Array.from(index.sample.subarray(lo, hi));
+  } else {
+    const bucketCount = Math.max(1, Math.floor(maxPoints / 2));
+    const bucketSize = Math.ceil(length / bucketCount);
+    const out: number[] = [];
+    for (let start = lo; start < hi; start += bucketSize) {
+      const [pMin, pMax] = rangeExtrema(index, start, Math.min(hi, start + bucketSize));
+      const min = index.sample[pMin];
+      const max = index.sample[pMax];
+      const first = col.t[min] <= col.t[max] ? min : max;
+      const second = first === min ? max : min;
+      if (!out.length || out[out.length - 1] !== first) out.push(first);
+      if (out[out.length - 1] !== second) out.push(second);
+    }
+    rows = out.slice(0, maxPoints).sort((a, b) => col.t[a] - col.t[b]);
+  }
+  return {
+    t: rows.map((k) => col.t[k]),
+    v: rows.map((k) => col.v[k]),
+    unit: unitOf(col, rows[0]),
+    downsampled,
+  };
+}
+
+/* First position in [lo, hi) with t[p] >= value (t non-decreasing). */
+function lowerBoundTime(t: Float64Array, value: number, lo: number, hi: number): number {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (t[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/* First position in [lo, hi) with t[p] > value (t non-decreasing). */
+function upperBoundTime(t: Float64Array, value: number, lo: number, hi: number): number {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (t[mid] <= value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function comparableBound(value: number | undefined): boolean {
+  return value === undefined || !Number.isNaN(Number(value));
 }
