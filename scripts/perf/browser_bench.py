@@ -478,8 +478,18 @@ def run(args) -> dict:
             }
             page.evaluate("() => window.__ctd.fitView()")
             page.wait_for_timeout(400)
+            if args.trace_burst:
+                # Chromium performance trace of both wheel bursts, to attribute
+                # main-thread long tasks (open it in DevTools > Performance).
+                categories = args.trace_categories.split(",") if args.trace_categories else None
+                browser.start_tracing(
+                    page=page, path=args.trace_burst, screenshots=False, categories=categories
+                )
             result["wheel_burst_in"] = page.evaluate(BURST_JS, [[-100] * 12, 16])
             result["wheel_burst_out"] = page.evaluate(BURST_JS, [[100] * 12, 16])
+            if args.trace_burst:
+                browser.stop_tracing()
+                result["burst_trace"] = args.trace_burst
 
             page.wait_for_timeout(300)
             result["paint_probe"] = {
@@ -515,6 +525,16 @@ def main() -> None:
     ap.add_argument("--rss-limit-mb", type=int, default=5500)
     ap.add_argument("--out", default="tmp/perf/results")
     ap.add_argument("--import-timeout-s", type=int, default=1800)
+    ap.add_argument(
+        "--trace-burst",
+        metavar="PATH",
+        help="write a Chromium performance trace (JSON) of the wheel bursts to PATH",
+    )
+    ap.add_argument(
+        "--trace-categories",
+        help="comma-separated Chromium trace categories for --trace-burst"
+        " (default: Playwright's DevTools timeline set)",
+    )
     args = ap.parse_args()
     if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
         import pwd

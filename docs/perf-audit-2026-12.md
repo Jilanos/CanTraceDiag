@@ -478,6 +478,51 @@ typed-array storage differences at 10 and 100 MiB are not attributed
 (old column buffers not yet collected is a possible cause, not
 verified).
 
+### Server wheel-burst stall at 1 GiB: attributed, not fixed
+
+Reproduced at the current branch (server mode, ASC 1 GiB, 8 signals,
+glow already removed), 2 runs: wheel burst in settles in 2 286 and
+2 236 ms with 5 and 4 main-thread long tasks (max 583 and 411 ms);
+single zoom-in steps also hit 479 ms. `browser_bench.py --trace-burst
+PATH` (new) records a Chromium trace of the two bursts;
+`--trace-categories` widens it.
+
+Cause: canvas rasterization, not script. In the longest task (577 ms)
+thread CPU time equals wall time, the V8 profiler shows the isolate
+idle for 98 % of the samples, and with the Skia categories enabled
+`CanvasRenderingContext2D::FinalizeFrame` -> `SkCanvas::drawPath` takes
+566 ms. The JS of the wheel handler (`setView`, `renderPlot`) is 2-3 ms.
+
+Mechanism, measured in isolation (headless Chromium, software raster,
+8 bands of a 2 600-point full-height step zigzag, line width 1.4,
+median of 3): the raster cost depends on the spacing of the vertical
+steps.
+
+| Step spacing (px) | 0.58 | 1.15 | 1.44 | 1.73 | 2.0 | 2.3 | 2.9 | 3.5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Frame raster (ms) | 34 | 21 | 1 892 | 1 136 | 551 | 217 | 22 | 20 |
+
+The server returns about 2 points per pixel (spacing ~0.6 px). A wheel
+notch redraws the old series stretched by 1.25x before the refetch
+lands, so the 4th to 7th notch of a fast burst lands in the slow
+zone. The traced task sequence (250, 586, 417, 424, 131, 65 ms) follows
+that pattern; the per-notch spacing was not logged in the trace. Line
+joins (miter, bevel, round) change nothing; clamping or culling the
+off-screen points changes nothing. 10 MiB is not affected; there the
+plotted series are not a full-height zigzag (not verified per signal).
+
+Candidate fixes, each measured in the same isolation test:
+
+| Option | Worst frame | Visual effect |
+| --- | ---: | --- |
+| Line width 1 (hairline) | 14 ms | thinner line; on a 2x display 1 CSS px is 2 device px and line width 2 shows the same slow zone (1 296 ms at 2.0 px spacing) |
+| Merge points closer than 3 px into one vertical span | 37 ms | identical when steps are 3.75 px or more apart; a dense series (0.58 px) turns from a solid band into 3 px stripes (80 000 of 98 000 lit pixels change) |
+| Stroke the path in chunks of 16 points | 74 ms | same look except anti-aliasing seams; the normal frame gets slower (34 -> 50 ms) |
+| Skip the synchronous redraw of stale data during a burst (draw only after the refetch) | not measured | the plot stops following the wheel until the data lands |
+
+No fix is applied: each option changes how the plot looks or behaves,
+which is a product choice.
+
 ## Reproduce
 
 ```bash
@@ -488,6 +533,8 @@ node spikes/pwa-local-engine/build-browser.mjs
 # size guard: a 300 MiB trace (pass --dbc so the shared perf.dbc is not rewritten)
 node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t300M.asc --size 300M --dbc tmp/perf/perf300.dbc
 .venv/bin/python scripts/perf/browser_bench.py --mode server --trace tmp/perf/t100M.asc
+# performance trace of the wheel bursts (open in DevTools > Performance)
+.venv/bin/python scripts/perf/browser_bench.py --mode server --trace tmp/perf/t1G.asc --trace-burst tmp/perf/burst.json
 node --expose-gc --max-old-space-size=5000 scripts/perf/pwa_engine_profile.mjs tmp/perf/t100M.asc tmp/perf/perf.dbc
 ```
 
@@ -514,6 +561,6 @@ browser + server RSS exceeds `--rss-limit-mb` (default 5 500).
 - Does a real PCAN-View v1.1 file write extended IDs without the `x` suffix? If
   so, both TRC readers turn them into anomalies (functional, outside this
   performance scope).
-- The main-thread long tasks (up to 892 ms) during a wheel burst on 1 GiB in
-  server mode are not explained by `renderPlot` (1-4 ms); a trace with the
-  Performance panel would attribute them.
+- The main-thread long tasks during a wheel burst on 1 GiB in server mode
+  are attributed (see "Server wheel-burst stall at 1 GiB"): Skia
+  rasterization of a dense step line. Which fix to take is open.
