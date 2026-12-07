@@ -152,6 +152,47 @@ class Sampler:
             self._stop.wait(0.2)
 
 
+def worker_heap_mb(browser) -> dict | None:
+    """JS heap used by the engine worker, through a browser-level CDP session.
+
+    The page heap metric does not include dedicated workers, and
+    performance.memory is not exposed in them.
+    """
+    try:
+        cdp = browser.new_browser_cdp_session()
+        targets = cdp.send("Target.getTargets")["targetInfos"]
+        workers = [t for t in targets if t.get("type") == "worker"]
+        if not workers:
+            return None
+        replies: list[dict] = []
+        cdp.on("Target.receivedMessageFromTarget", lambda e: replies.append(e))
+        session = cdp.send(
+            "Target.attachToTarget", {"targetId": workers[0]["targetId"], "flatten": False}
+        )["sessionId"]
+        request = json.dumps({"id": 1, "method": "Runtime.getHeapUsage"})
+        cdp.send("Target.sendMessageToTarget", {"sessionId": session, "message": request})
+        for _ in range(50):
+            for reply in replies:
+                message = json.loads(reply["message"])
+                if message.get("id") == 1:
+                    cdp.send("Target.detachFromTarget", {"sessionId": session})
+                    cdp.detach()
+                    usage = message["result"]
+                    # Typed-array storage sits outside usedSize; report both.
+                    return {
+                        "used_mb": round(usage["usedSize"] / 2**20, 1),
+                        "backing_store_mb": round(usage.get("backingStorageSize", 0) / 2**20, 1),
+                    }
+            cdp.send("Browser.getVersion")  # a round trip delivers pending events
+            time.sleep(0.02)
+        print("worker heap: no reply from the worker target", file=sys.stderr)
+        cdp.detach()
+    except Exception as exc:
+        print(f"worker heap: {exc}", file=sys.stderr)
+        return None
+    return None
+
+
 def js_heap_mb(cdp) -> float | None:
     try:
         metrics = {m["name"]: m["value"] for m in cdp.send("Performance.getMetrics")["metrics"]}
@@ -395,6 +436,7 @@ def run(args) -> dict:
                 browser.close()
                 return result
             result["js_heap_after_import_mb"] = js_heap_mb(cdp)
+            result["worker_js_heap_after_import_mb"] = worker_heap_mb(browser)
             result["rss_after_import_mb"] = {k: round(v, 1) for k, v in sampler.snapshot().items()}
             result["rss_peak_import_mb"] = {k: round(v, 1) for k, v in sampler.peak.items()}
 
@@ -410,6 +452,7 @@ def run(args) -> dict:
                 else None
             )
             result["js_heap_with_signals_mb"] = js_heap_mb(cdp)
+            result["worker_js_heap_with_signals_mb"] = worker_heap_mb(browser)
 
             # ---- (3) zoom in / zoom out / pan ------------------------------
             zin = [page.evaluate(STEP_JS, ["wheel", -100]) for _ in range(10)]

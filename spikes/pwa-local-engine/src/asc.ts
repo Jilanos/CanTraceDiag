@@ -76,8 +76,8 @@ export type ChunkedReadOptions = {
 /* Read a text trace chunk by chunk and hand every line (without its line
  * break) to `onLine`. Only one chunk and one partial line are held at a time,
  * so the file size is not bounded by the maximum JS string length, and every
- * chunk read is an await: the caller's event loop can deliver a cancel between
- * chunks. Line splitting matches `text.split(/\r?\n/)` on the whole text. */
+ * chunk read is an await followed by a macrotask turn: the caller's event loop
+ * can deliver a cancel between chunks. Line splitting matches `text.split(/\r?\n/)` on the whole text. */
 export async function forEachTextLine(
   file: Blob,
   onLine: (line: string) => void,
@@ -97,6 +97,9 @@ export async function forEachTextLine(
     carry = lines.pop() ?? "";
     for (const line of lines) onLine(line);
     options.onProgress?.(offset, file.size);
+    // A macrotask turn per chunk: a read that resolves at once (in-memory
+    // Blob) still lets a cancel message in before the next chunk.
+    if (offset < file.size) await new Promise((resolve) => setTimeout(resolve, 0));
   }
   if (options.shouldCancel?.()) throw new ImportCancelledError();
   carry += decoder.decode();

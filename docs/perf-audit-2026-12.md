@@ -349,6 +349,74 @@ with the page's GC and paint; the scan itself (hotspot 4) is unchanged and
 still sets the 200 MiB refresh at ~1 s. Import ready is about the same: the
 same parse and decode now run in the worker.
 
+### Fix 2: frames in typed columns, signals decoded when plotted
+
+`src/frames.ts` holds every frame in typed columns: `Float64Array`
+timestamps, `Uint32Array` ids, one byte for flags, DLC and decode status,
+interned channel, direction, id hex, message and DBC names, and every payload
+in one byte slab (about 40 bytes per frame). The importer pushes each parsed
+line straight into it, so no per-frame object outlives its line. Import
+then computes each frame's decode status without decoding a signal
+(`Decoder.classify`: the same checks as `decodeFrame`, including "a signal
+would read past the payload", from the payload length and the multiplexer
+value) and records the present signals per id and multiplexer value. A
+signal is decoded on first use (plot, cursor, stats, integral, export) from
+the frames of its message ids into a per-signal column (`Float64Array` time,
+value and order), then cached (least recently used dropped beyond 24 M
+samples). `data_hex` is derived from the payload, as both parsers produced
+it. Every former query keeps its exact order, filter and tie rules.
+
+Parity: a throwaway dump of every API answer (status, signals, trace pages,
+locate, report, series full / decimated / windowed, cursors, stats,
+integral, CSV long and wide, frame signals) on 8 traces (the ASC/TRC
+fixtures, no DBC, a multiplexed edge-case trace, a 2 MiB perf trace) is
+byte-identical before and after. `tests/lazy-decode.test.ts` keeps that
+check in CI against the former eager decode, on multiplexed, malformed,
+remote, short-payload and shared-name messages.
+
+Also: `forEachTextLine` now yields one macrotask per 8 MiB chunk, so a
+cancel reaches the worker during the read even when the read resolves at
+once. The worker-cancel test needed it: with the decode phase gone, its
+poll no longer got a turn before the import ended.
+
+Engine phases, Node (`pwa_engine_profile.mjs`, now on `importFile`), ASC
+200 MiB, one run: import 16.0 s (read and parse 15.5 s, sort 0.07 s, decode
+statuses 0.33 s, row index 0.07 s); JS heap after import 5 MB plus 176 MB of
+typed arrays; process peak RSS 423 MB. First series of a signal (decode,
+including the per-id frame index built once) 195 ms, same call cached 5 ms,
+8 signals full range 311 ms, 8 signals on a 1 % window 29 ms, cursors on 8
+signals 3 ms.
+
+Browser bench (before = build with fixes 1, 4, 5 and 7; 3 runs, median):
+
+| Metric | 10 MiB before -> after | 100 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- | --- |
+| Import ready | 1.24 -> 0.85 s | 10.4 -> 7.05 s | 23.4 -> 14.0 s |
+| Renderer RSS peak during import | 375 -> 204 MB | 1 702 -> 371 MB | 3 139 -> 429 MB |
+| Renderer RSS after import | 375 -> 211 MB | 1 721 -> 341 MB | 2 664 -> 428 MB |
+| Worker JS heap after import (used / typed-array storage) | n/m -> 4.0 / 17 MB | n/m -> 0.9 / 107 MB | n/m -> 0.9 / 214 MB |
+| Worker JS heap with 8 signals plotted | n/m -> 7.2 / 18 MB | n/m -> 1.0 / 120 MB | n/m -> 8.7 / 239 MB |
+| Add signal (median of 8 / slowest of 8) | 31 / 34 -> 30 / 36 ms | 114 / 114 -> 47 / 150 ms | 211 / 230 -> 97 / 256 ms |
+| Remove signal | 14 -> 14 ms | 23 -> 24 ms | 49 -> 49 ms |
+| Zoom in / zoom out / pan refresh | 137 / 136 / 136 -> 151 / 153 / 142 ms | 515 / 504 / 510 -> 134 / 132 / 132 ms | 1 055 / 1 053 / 1 049 -> 135 / 133 / 133 ms |
+| Wheel burst settle / worst frame | 343 / 17 -> 338 / 17 ms | 240 / 33 -> 367 / 33 ms | 668 / 33 -> 374 / 33 ms |
+| Longest main-thread task during import | 78 -> 60 ms | 70 -> 60 ms | 102 -> 59 ms |
+
+n/m: not measured. The worker heap is read through a browser-level CDP
+session (`Runtime.getHeapUsage` on the worker target), added to
+`browser_bench.py` with this fix; typed-array storage sits outside V8's
+`usedSize`, so both are shown. The slowest add is the first one of the
+run: it also builds the per-id frame index. At 200 MiB it is 26 ms slower
+than before (230 -> 256 ms); the 7 others are faster. Zoom/pan refresh at 100-200 MiB
+is now at the 10 MiB level (debounce plus a few ms of series work), so
+hotspot 4 is gone for the PWA without fix 3. Wheel burst settle at 100 MiB
+rose from 240 to 367 ms; the 10 and 200 MiB values did not, and it was not
+attributed. Against the job targets at 200 MiB: import completes in 3 of 3
+runs, worker JS heap 0.9 MB used plus 214 MB typed arrays (target: well
+under 1.5 GB), add signal 97 ms median and 256 ms slowest (target: under
+1 s). The read and parse phase (hotspot 7, fix 6) is now most of the
+import time.
+
 ## Reproduce
 
 ```bash

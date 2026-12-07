@@ -250,10 +250,12 @@ describe("worker engine protocol", () => {
         const run = backend.uploadWithProgress(data, () => {});
         const outcome = run.then(() => "completed", (error: Error) => error.message);
         assert.equal((await backend.api("/api/import-job") as ImportProgress).cancellable, true);
-        // Wait until the worker reports reading, then cancel mid-import.
+        // Wait until the worker reports reading or sorting, then cancel
+        // mid-import. In this single-thread test the poll only runs at the
+        // import's yield points.
         for (let tries = 0; tries < 2000; tries += 1) {
           const job = await backend.api("/api/import-job") as ImportProgress;
-          if (/Reading trace|Decoding/.test(job.detail ?? "")) break;
+          if (/Reading trace|Sorting frames|Decoding/.test(job.detail ?? "")) break;
           await new Promise((resolve) => setTimeout(resolve, 1));
         }
         assert.deepEqual(await backend.api("/api/import-cancel", { method: "POST" }), { cancelled: true });

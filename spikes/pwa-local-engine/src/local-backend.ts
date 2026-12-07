@@ -1,9 +1,10 @@
-import { AscScanner, forEachTextLine, ImportCancelledError, parseAscText, type AscItem } from "./asc.ts";
-import { parseTrcLine, parseTrcText, type TrcItem } from "./trc.ts";
+import { AscScanner, forEachTextLine, ImportCancelledError, parseAscText } from "./asc.ts";
+import { parseTrcLine, parseTrcText } from "./trc.ts";
 import { DbcCatalog } from "./dbc.ts";
 import { Decoder } from "./decode.ts";
+import { FrameTable } from "./frames.ts";
 import { LocalTraceStore } from "./store.ts";
-import type { ImportProgress, NonDataEvent, RawCanFrame } from "./types.ts";
+import type { ImportProgress, NonDataEvent } from "./types.ts";
 
 export class LocalPwaBackend {
   store = new LocalTraceStore();
@@ -20,10 +21,11 @@ export class LocalPwaBackend {
 
     this.lastJob = { phase: "indexing", progress: 0.2, cancellable: true };
     const parsed = isTrc(traceName, traceText) ? parseTrcText(traceText) : parseAscText(traceText);
-    const items: Array<AscItem | TrcItem> = [];
-    for (const frame of parsed.frames) items.push({ kind: "frame", frame });
-    for (const event of parsed.events) items.push({ kind: "event", event });
-    this.ingestItems(items, this.decoder(resolution));
+    const frames = new FrameTable();
+    for (const frame of parsed.frames) frames.push(frame);
+    this.loadTrace(frames, parsed.events, this.decoder(resolution));
+    this.store.decodeStatuses(0, frames.length);
+    this.store.finishDecodeStatuses();
     return this.completeImport();
   }
 
@@ -59,17 +61,17 @@ export class LocalPwaBackend {
       const head = await file.slice(0, 64 * 1024).text();
       const trc = isTrc(traceName, head);
       const scanner = new AscScanner();
-      // Frames first, then events, as importText builds them: the stable
-      // timestamp sort then breaks frame/event ties the same way.
-      const frameItems: Array<AscItem | TrcItem> = [];
-      const eventItems: Array<AscItem | TrcItem> = [];
+      // Frames go straight into typed columns; no per-frame object outlives
+      // its line.
+      const frames = new FrameTable();
+      const events: Array<Omit<NonDataEvent, "seq">> = [];
       const totalMb = formatMb(file.size);
       report({ phase: "indexing", progress: 0.05, cancellable: true, detail: `Reading trace 0% (0 / ${totalMb} MiB)` });
       await forEachTextLine(file, (line) => {
         const item = trc ? parseTrcLine(line) : scanner.feed(line);
         if (!item) return;
-        if (item.kind === "frame") frameItems.push(item);
-        else eventItems.push(item);
+        if (item.kind === "frame") frames.push(item.frame);
+        else events.push(item.event);
       }, {
         shouldCancel,
         chunkSize: control.chunkSize,
@@ -83,9 +85,11 @@ export class LocalPwaBackend {
           });
         },
       });
-      for (const item of eventItems) frameItems.push(item);
-      eventItems.length = 0;
-      await this.ingestItemsAsync(frameItems, this.decoder(resolution), report, shouldCancel);
+      report({ phase: "decoding", progress: 0.6, cancellable: true, detail: "Sorting frames" });
+      await yieldToEventLoop();
+      if (shouldCancel()) throw new ImportCancelledError();
+      this.loadTrace(frames, events, this.decoder(resolution));
+      await this.decodeStatusesAsync(frames.length, report, shouldCancel);
       if (shouldCancel()) throw new ImportCancelledError();
       const result = this.completeImport();
       control.onProgress?.(this.lastJob);
@@ -286,58 +290,32 @@ export class LocalPwaBackend {
     this.lastJob = { phase: "idle", progress: 0, cancellable: false };
   }
 
-  private ingestItems(items: Array<AscItem | TrcItem>, decoder: Decoder): void {
-    let frameSeq = 0;
-    let eventSeq = 0;
-    const frames: RawCanFrame[] = [];
-    const events: NonDataEvent[] = [];
-    for (const item of items.sort((a, b) => timestamp(a) - timestamp(b))) {
-      if (item.kind === "frame") {
-        const decoded = decoder.decodeFrame({ ...item.frame, seq: frameSeq });
-        frames.push(decoded.frame);
-        this.store.ingestSamples(decoded.samples);
-        frameSeq += 1;
-      } else {
-        events.push({ ...item.event, seq: eventSeq });
-        eventSeq += 1;
-      }
-    }
-    this.store.ingestFrames(frames);
-    this.store.ingestEvents(events);
+  /* Put a parsed trace in the store: frames sorted by timestamp (stable, as
+   * the former whole-trace sort), events sorted the same way, sequence
+   * numbers in trace order. */
+  private loadTrace(frames: FrameTable, events: Array<Omit<NonDataEvent, "seq">>, decoder: Decoder): void {
+    frames.sortByTimestamp();
+    const ordered = [...events]
+      .sort((a, b) => a.timestamp_s - b.timestamp_s)
+      .map((event, seq) => ({ ...event, seq }));
+    this.store.loadFrames(frames, ordered, decoder);
   }
 
-  /* ingestItems in slices: between slices it reports decode progress, yields
-   * to the event loop (so a cancel message can arrive) and checks the cancel
-   * flag. Same frame order, sequence numbers and store calls as ingestItems. */
-  private async ingestItemsAsync(
-    items: Array<AscItem | TrcItem>,
-    decoder: Decoder,
+  /* decodeStatuses in slices: between slices it reports progress, yields to
+   * the event loop (so a cancel message can arrive) and checks the cancel
+   * flag. Signal values are not decoded here; a signal is decoded when it is
+   * first plotted or queried. */
+  private async decodeStatusesAsync(
+    total: number,
     report: (job: ImportProgress) => void,
     shouldCancel: () => boolean,
   ): Promise<void> {
-    report({ phase: "decoding", progress: 0.6, cancellable: true, detail: "Sorting frames" });
-    await yieldToEventLoop();
-    if (shouldCancel()) throw new ImportCancelledError();
-    items.sort((a, b) => timestamp(a) - timestamp(b));
-    let frameSeq = 0;
-    let eventSeq = 0;
-    const frames: RawCanFrame[] = [];
-    const events: NonDataEvent[] = [];
-    const total = items.length;
+    const slice = 65_536;
     let sliceStart = now();
-    for (let index = 0; index < total; index += 1) {
-      const item = items[index];
-      if (item.kind === "frame") {
-        const decoded = decoder.decodeFrame({ ...item.frame, seq: frameSeq });
-        frames.push(decoded.frame);
-        this.store.ingestSamples(decoded.samples);
-        frameSeq += 1;
-      } else {
-        events.push({ ...item.event, seq: eventSeq });
-        eventSeq += 1;
-      }
-      if ((index & 4095) === 4095 && now() - sliceStart > 50) {
-        const fraction = (index + 1) / total;
+    for (let from = 0; from < total; from += slice) {
+      this.store.decodeStatuses(from, Math.min(total, from + slice));
+      if (now() - sliceStart > 50) {
+        const fraction = Math.min(total, from + slice) / total;
         report({
           phase: "decoding",
           progress: Math.min(0.95, 0.6 + 0.35 * fraction),
@@ -349,12 +327,9 @@ export class LocalPwaBackend {
         sliceStart = now();
       }
     }
-    items.length = 0;
+    this.store.finishDecodeStatuses();
     report({ phase: "decoding", progress: 0.96, cancellable: true, detail: "Indexing trace rows" });
     await yieldToEventLoop();
-    if (shouldCancel()) throw new ImportCancelledError();
-    this.store.ingestFrames(frames);
-    this.store.ingestEvents(events);
   }
 
   private conflictPayload(): Array<{ id_hex: string; options: Array<{ database: string; message: string }> }> {
@@ -406,13 +381,14 @@ export function localTraceRejection(name: string): string | null {
 
 /* Largest trace the browser engine accepts, in bytes (inclusive).
  *
- * The engine holds every frame and every decoded sample in the tab's memory.
- * The supported size is 200 MB of ASC (owner decision 2026-12-07). Measured
- * with the worker engine (docs/perf-audit-2026-12.md, "Fixes applied"): peak
- * renderer RSS 3.1 GB at 200 MiB and 4.2 GB at 300 MiB, while a 500 MiB trace
- * crashed the renderer out of memory at 4.8 GB. 256 MiB keeps about 1 GB of
- * that margin. Larger files are refused before any read rather than failing
- * late or importing nothing. */
+ * The engine holds every frame in the tab's memory (typed columns, about 40
+ * bytes per frame) and decodes a signal only when it is used. The supported
+ * size is 200 MB of ASC (owner decision 2026-12-07). Measured with the
+ * columnar engine (docs/perf-audit-2026-12.md, "Fixes applied"): peak
+ * renderer RSS 429 MB at 200 MiB, against 3.1 GB with the former eager
+ * decode, which is what set this limit (300 MiB peaked at 4.2 GB, 500 MiB
+ * crashed at 4.8 GB). Larger files are refused before any read rather than
+ * failing late or importing nothing. */
 export const MAX_LOCAL_TRACE_BYTES = 256 * 1024 * 1024;
 
 /** Why a trace of this size cannot be imported locally, or null when it can be. */
@@ -440,10 +416,6 @@ function now(): number {
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function timestamp(item: AscItem | TrcItem): number {
-  return item.kind === "frame" ? item.frame.timestamp_s : item.event.timestamp_s;
 }
 
 function isTrc(name: string, text: string): boolean {

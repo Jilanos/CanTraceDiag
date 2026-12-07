@@ -131,7 +131,7 @@ function referenceRows(frames: RawCanFrame[], events: RefEvent[], samples: Decod
       if (msg && !(f.message_name ?? "").toLowerCase().includes(msg)) return;
       if (dir && f.direction.toLowerCase() !== dir) return;
       if (st && f.decode_status.toLowerCase() !== st) return;
-      rows.push({ timestamp_s: f.timestamp_s, kind: "frame", key: `f${parseInt(f.data_hex!, 16)}` });
+      rows.push({ timestamp_s: f.timestamp_s, kind: "frame", key: `f${parseInt(f.data_hex!.replaceAll(" ", ""), 16)}` });
     });
   }
   if ((o.includeEvents ?? true) && !signalIds && !frameOnly) {
@@ -157,7 +157,9 @@ describe("LocalTraceStore indexed trace paging", () => {
     f.direction = i % 3 ? "Rx" : "Tx";
     f.decode_status = i % 5 ? "ok" : "unknown_id";
     f.message_name = i % 5 ? `Msg${i % ids.length}` : null;
-    f.data_hex = i.toString(16);
+    // The store derives data_hex from the payload: the frame number is the key.
+    f.data = Uint8Array.from([i >> 8, i & 0xff]);
+    f.data_hex = [...f.data].map((byte) => byte.toString(16).toUpperCase().padStart(2, "0")).join(" ");
     frames.push(f);
   }
   const events: RefEvent[] = Array.from({ length: 40 }, (_, i) => ({
@@ -175,7 +177,7 @@ describe("LocalTraceStore indexed trace paging", () => {
   store.ingestEvents(events);
   store.ingestSamples(samples);
   const keyOf = (r: { kind: string; data_hex: string | null; detail: string | null }) =>
-    r.kind === "frame" ? `f${parseInt(r.data_hex!, 16)}` : r.detail!;
+    r.kind === "frame" ? `f${parseInt(r.data_hex!.replaceAll(" ", ""), 16)}` : r.detail!;
   const cases: TraceOptions[] = [
     {},
     { start: 0.5, end: 1.2 },

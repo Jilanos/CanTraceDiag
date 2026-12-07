@@ -1,12 +1,74 @@
-import type { DecodedSignalSample, MessageDefinition, RawCanFrame } from "./types.ts";
+import type { DecodedSignalSample, MessageDefinition, RawCanFrame, SignalDefinition } from "./types.ts";
+import { STATUS_AMBIGUOUS_ID, STATUS_DECODE_ERROR, STATUS_NO_DATABASE, STATUS_OK, STATUS_UNKNOWN_ID } from "./frames.ts";
+
+/* What decodeFrame needs to know about one signal to tell, from the payload
+ * length alone, whether extracting it would throw. */
+type SignalFit = {
+  signal: SignalDefinition;
+  /** Payload bytes extractSignal reads (highest byte index + 1); Infinity when the length is unsupported. */
+  need: number;
+};
+
+export type MessagePlan = {
+  message: MessageDefinition;
+  mux: SignalFit | null;
+  signals: SignalFit[];
+};
 
 export class Decoder {
   private messages: Map<number, MessageDefinition> | null;
   private ambiguousIds: Set<number>;
 
+  private plans = new Map<number, MessagePlan>();
+  /** Multiplexer value of the last frame classify() found "ok" (null without multiplexer). */
+  lastMuxValue: number | null = null;
+
   constructor(messages: Map<number, MessageDefinition> | null, ambiguousIds = new Set<number>()) {
     this.messages = messages;
     this.ambiguousIds = ambiguousIds;
+  }
+
+  get messageMap(): Map<number, MessageDefinition> | null {
+    return this.messages;
+  }
+
+  plan(id: number): MessagePlan | null {
+    let plan = this.plans.get(id);
+    if (plan) return plan;
+    const message = this.messages?.get(id);
+    if (!message) return null;
+    const muxSignal = message.signals.find((signal) => signal.is_multiplexer);
+    plan = {
+      message,
+      mux: muxSignal ? signalFit(muxSignal) : null,
+      signals: message.signals.map(signalFit),
+    };
+    this.plans.set(id, plan);
+    return plan;
+  }
+
+  /* The decode status decodeFrame would give this frame, without decoding
+   * its signals: describeFrame's checks, then whether any extraction would
+   * throw (decodeFrame turns that into "decode_error"). Allocates nothing. */
+  classify(id: number, data: Uint8Array, isRemote: boolean): number {
+    if (!this.messages) return STATUS_NO_DATABASE;
+    const plan = this.plan(id);
+    if (!plan) return this.ambiguousIds.has(id) ? STATUS_AMBIGUOUS_ID : STATUS_UNKNOWN_ID;
+    const length = data.length;
+    if (length < plan.message.dlc && !isRemote) return STATUS_DECODE_ERROR;
+    let muxValue: number | null = null;
+    if (plan.mux) {
+      if (plan.mux.need > length) return STATUS_DECODE_ERROR;
+      const mux = plan.mux.signal;
+      muxValue = extractSignal(data, mux.start_bit, mux.bit_length, mux.byte_order);
+    }
+    for (const fit of plan.signals) {
+      const multiplex = fit.signal.multiplex_value;
+      if (multiplex !== null && multiplex !== muxValue) continue;
+      if (fit.need > length) return STATUS_DECODE_ERROR;
+    }
+    this.lastMuxValue = muxValue;
+    return STATUS_OK;
   }
 
   describeFrame(frame: RawCanFrame): RawCanFrame {
@@ -62,6 +124,33 @@ export class Decoder {
       sample.message_name === messageName && sample.signal_name === signalName
     )) ?? null;
   }
+}
+
+/* Physical value of one signal of an "ok" frame, computed exactly as
+ * decodeFrame does. */
+export function signalValue(data: Uint8Array, signal: SignalDefinition): number {
+  const raw = extractSignal(data, signal.start_bit, signal.bit_length, signal.byte_order);
+  const signed = signal.signed ? signExtend(raw, signal.bit_length) : raw;
+  return signed * signal.factor + signal.offset;
+}
+
+function signalFit(signal: SignalDefinition): SignalFit {
+  const bits = signal.bit_length;
+  if (bits <= 0 || bits > 52) return { signal, need: Infinity };
+  if (signal.byte_order === "little") {
+    // extractSignal only rejects byte indexes past the payload end here.
+    return { signal, need: Math.floor((signal.start_bit + bits - 1) / 8) + 1 };
+  }
+  let high = -1;
+  let bitIndex = signal.start_bit;
+  for (let i = 0; i < bits; i += 1) {
+    const byteIndex = Math.floor(bitIndex / 8);
+    if (byteIndex < 0) return { signal, need: Infinity };
+    if (byteIndex > high) high = byteIndex;
+    const bitInByte = bitIndex % 8;
+    bitIndex = bitInByte === 0 ? bitIndex + 15 : bitIndex - 1;
+  }
+  return { signal, need: high + 1 };
 }
 
 export function extractSignal(

@@ -16,6 +16,7 @@ const APP_SHELL = [
   "./browser/dbc.mjs",
   "./browser/decode.mjs",
   "./browser/engine-worker.mjs",
+  "./browser/frames.mjs",
   "./browser/integral.mjs",
   "./browser/local-backend.mjs",
   "./browser/store.mjs",
