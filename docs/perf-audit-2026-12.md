@@ -1,0 +1,241 @@
+# Performance audit: trace opening and plot navigation (2026-12-07)
+
+Revision audited: `3b6edec` (`main`, v1.4.0). Scope: performance only, of
+(1) opening an ASCII trace (`.asc`, PCAN `.trc` v1.1) and (2) plot navigation
+(zoom in, zoom out, pan, add and remove a signal). Priority is the hosted static
+PWA (`spikes/pwa-local-engine/site`, the artifact deployed at
+cantracediag.paulmondou.fr); server mode (`cantracediag serve`) is measured with
+the same files for comparison. No application code was changed.
+
+Earlier audits are not repeated here. `AUDIT_TECHNIQUE.md` (2026-07-25) only
+asked, in its last section, for "performance and size budgets on realistic
+traces for the PWA"; that is still open (README "Known limits": no
+representative CI performance budget). Since then the server path gained 4x
+faster ASC indexing and lazy per-signal decoding (`e8b6369`, `0c094f2`) and a
+1 GiB qualification; the PWA engine was not touched by that work.
+
+## Method
+
+| Item | Value |
+| --- | --- |
+| Machine | Intel Core i7-12700H (20 threads), WSL2 Linux 6.18, 7.6 GiB RAM + 2 GiB swap |
+| Browser | Chromium 151.0.7922.34, Playwright headless shell, viewport 1600x900, no GPU (software raster) |
+| PWA | `node spikes/pwa-local-engine/build-browser.mjs` at `3b6edec` (build version `6848d633223912d7`), served by `python -m http.server` on loopback |
+| Server | `cantracediag serve` (Python 3.14, DuckDB), `CANTRACEDIAG_EPHEMERAL=1`, same browser |
+| Fixtures | `scripts/perf/generate_perf_trace.mjs`: 150 IDs (120 in the DBC, 30 unknown, 15 extended), DBC with 120 messages / 648 signals, periods 10 ms to 1 s (~5.4 kframes/s), DLC 8. Sizes 10 MiB, 100 MiB, 500 MiB, 1 GiB ASC; 100 MiB TRC. Kept under `tmp/perf/` (git-ignored) |
+| Driver | `scripts/perf/browser_bench.py`: real UI (file inputs, Load button, signal checkboxes, synthetic `WheelEvent` on the canvas, pan through `setView(..., {preserveSpan: true})`, the call the pointer handler makes) |
+| Engine breakdown | `scripts/perf/pwa_engine_profile.mjs`: the exact built PWA modules in Node 26, phase by phase, plus a `--cpu-prof` on 10 MiB |
+
+Definitions:
+
+- **Import ready**: click on Load until the UI shows the trace (LED `indexed`,
+  summary and first trace page rendered), timed in the page.
+- **Time to first plot**: import ready + adding the first signal until its
+  series is painted (the UI plots nothing until a signal is chosen).
+- **Long tasks**: `PerformanceObserver('longtask')` on the page main thread.
+- **Memory**: CDP `JSHeapUsedSize`; RSS of the renderer and of the whole
+  browser / server process tree sampled every 200 ms (peak).
+- **Zoom/pan refresh**: one wheel notch (factor 0.8 / 1.25) or a pan of 10 % of
+  the span, until the refetched series of all 8 plotted signals is painted.
+  Median of 10 steps. Includes the UI's fixed 120 ms debounce
+  (`plot.js:181`).
+- **Sync**: the synchronous re-render on the old data right after the input.
+- **Wheel burst**: 12 wheel events 16 ms apart; settle time until the refetch is
+  painted, and the worst frame interval during the gesture.
+- **Add / remove signal**: click on the checkbox until the series is plotted
+  (add) or the band is gone (remove), with 8 signals = first signal of the
+  8 heaviest (10 ms) messages, added one after the other.
+
+Each cell is one run. Run-to-run variance seen on the PWA 10 MiB import:
+1.3 s to 2.8 s over four runs (first run in a fresh shell slower).
+
+## Results
+
+### Opening a trace
+
+| Trace | Mode | Import ready | Time to first plot | Longest main-thread task | JS heap after import | Peak RSS (renderer / browser / server) |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| ASC 10 MiB (164 k frames) | PWA | 1.34 s | 1.42 s | 1 306 ms | 155 MB | 494 / 885 / - MB |
+| ASC 10 MiB | server | 1.57 s | 1.70 s | 84 ms | 4 MB | 261 / 653 / 343 MB |
+| ASC 100 MiB (1.64 M frames) | PWA | **25.1 s** | 25.3 s | **24 294 ms** | **1 958 MB** | 2 599 / 2 992 / - MB |
+| ASC 100 MiB | server | 12.5 s | 12.7 s | 61 ms | 4 MB | 270 / 668 / 613 MB |
+| TRC 100 MiB (1.44 M frames) | PWA | 12.3 s | 12.5 s | 11 852 ms | 1 796 MB | 2 429 / 2 820 / - MB |
+| TRC 100 MiB | server | 17.5 s | 17.6 s | 137 ms | 4 MB | 247 / 646 / 569 MB |
+| ASC 500 MiB (8.2 M frames) | PWA | **renderer crashed (OOM) after ~95 s** | - | - | - | 4 768 / 5 147 / - MB |
+| ASC 500 MiB | server | 61.0 s | 62.0 s | 76 ms | 3 MB | 247 / 648 / 818 MB |
+| ASC 1 GiB (16.8 M frames) | PWA | **"indexed" with 0 frames, no error** | - | - | - | 2 123 / 2 509 / - MB |
+| ASC 1 GiB | server | 138.1 s | 139.1 s | 117 ms | 3 MB | 239 / 637 / 1 026 MB |
+
+PWA and server agree on frame, event and decode counts for every trace both
+could open (for example 1 638 392 frames, 1 310 716 decoded, 8 events on ASC
+100 MiB).
+
+### Plot navigation (8 signals plotted)
+
+| Trace | Mode | Zoom in | Zoom out | Pan | Sync re-render | Wheel burst settle / worst frame | Add signal (median) | Remove signal (median) |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| ASC 10 MiB | PWA | 237 ms | 264 ms | 232 ms | 1-2 ms | 521 ms / 67 ms | 86 ms | 68 ms |
+| ASC 10 MiB | server | 188 ms | 177 ms | 169 ms | 1-2 ms | 520 ms / 50 ms | 134 ms | 75 ms |
+| ASC 100 MiB | PWA | **977 ms** | **1 139 ms** | **1 162 ms** | 2 ms | 1 387 ms / **817 ms** | 272 ms | 121 ms |
+| ASC 100 MiB | server | 211 ms | 216 ms | 213 ms | 1 ms | 603 ms / 50 ms | 179 ms | 83 ms |
+| TRC 100 MiB | PWA | 925 ms | 908 ms | 891 ms | 1-2 ms | 1 209 ms / 700 ms | 201 ms | 92 ms |
+| TRC 100 MiB | server | 214 ms | 213 ms | 213 ms | 1 ms | 552 ms / 50 ms | 180 ms | 83 ms |
+| ASC 500 MiB | server | 243 ms | 226 ms | 222 ms | 1-2 ms | 1 089 ms / 183 ms | 929 ms | 747 ms |
+| ASC 1 GiB | server | 418 ms | 410 ms | 222 ms | 2 ms | 3 240 ms / 900 ms | 1 113 ms | 393 ms |
+
+Every refresh value includes the 120 ms debounce. Series payloads are bounded
+(2 x plot width = ~2 600 points per signal, `signals.js:279`), so the JS
+`renderPlot()` call itself stays at 1-4 ms at every size.
+
+### Paint cost (same 8 signals, ~16 k points, renderPlot every frame)
+
+| Mode | With glow (`shadowBlur = 4`) | Glow disabled (bench-only override) |
+| --- | --- | --- |
+| PWA 10 MiB | p50 50.0 ms, p95 83.3 ms per frame | p50 16.7 ms, p95 33.4 ms |
+| server 10 MiB | p50 49.9 ms, p95 50.1 ms | p50 16.7 ms, p95 33.4 ms |
+
+The JS part of `renderPlot()` is ~1 ms; the 50 ms is canvas rasterization of
+the blurred strokes. Reserve: measured with software raster (no GPU in headless
+WSL); a GPU-accelerated desktop browser may be cheaper.
+
+### PWA engine breakdown (Node, same modules, ASC 100 MiB)
+
+| Phase | Time | Heap after |
+| --- | ---: | ---: |
+| Read file as one string | 0.6 s | - |
+| `parseAscText`: split lines, regex, per-frame objects | 8.5 s | 795 MB |
+| Build items + sort by timestamp | 0.2 s | - |
+| Decode every signal of every frame + ingest (6.05 M sample objects) | 10.0 s | 1 778 MB |
+| `/api/signals` (`presentSignalKeys`) | 2.2 s | - |
+| `/api/trace` first page of 200 rows | 1.5 s | - |
+| `/api/series`, 8 signals, full range | 673 ms | - |
+| `/api/series`, 8 signals, 1 % window | 661 ms | - |
+| `/api/cursors`, 8 signals | 626 ms | - |
+
+TRC 100 MiB: parse 6.9 s, decode + ingest 5.4 s. CPU profile on 10 MiB (top
+self time): GC 14 %, `extractSignal` 12 %, `parseDataFrame` 10 %,
+`ingestFrames` 7 %, `decodeFrame` 6 %, `parseBody` 6 %, `parseIntSafe` 5 %,
+`presentSignalKeys` 4 %, series filter closure 4 %.
+
+## Hotspots
+
+Paths are in `spikes/pwa-local-engine/src/` unless stated (the built
+`browser/*.mjs` have the same line numbers).
+
+1. **Whole trace read as one string on the main thread** -
+   `product-backend.ts:146` `await trace.text()`, then
+   `local-backend.ts:33` parses it synchronously. The whole import (parse,
+   decode, ingest, `/api/signals`, first trace page) runs as one task: 24.3 s of
+   frozen tab at 100 MiB, no progress, cancel impossible (`/api/import-cancel`
+   answers "Local imports finish synchronously"). No Web Worker is used. The
+   streaming reader `importAscFile` (`asc.ts:60`) exists but is not used by the
+   product path, and the 2026-07-22 worker spike (`spikes/pwa-500mb`, 60 MiB/s,
+   ~1 MB heap at 500 MiB) was never adopted.
+2. **1 GiB silent empty import** - above V8's maximum string length,
+   `trace.text()` yields no usable text and the import completes as "indexed"
+   with 0 frames and no error (measured). The 500 MiB file is read but the
+   renderer is killed out of memory ~95 s later. The PWA has no size guard.
+3. **Eager decode of every signal into per-sample objects** -
+   `local-backend.ts:200-218` decodes all 648 DBC signals of every frame at
+   import; `decode.ts:40` allocates one 7-field object per sample (with the
+   message, signal, channel and unit strings repeated), kept in
+   `store.ts:20` `samples: DecodedSignalSample[]`. 6 M objects = ~1 GB of the
+   ~2 GB heap at 100 MiB, and half of the import time. Frames are kept as 14
+   boxed JS arrays plus one `Uint8Array` per frame (`store.ts:5-18`), not the
+   primitive columns the 0.2 storage decision called for
+   (`storage-decision-2026-07-22.md`). The server decodes lazily per plotted
+   signal.
+4. **Every series request scans and sorts all samples** -
+   `store.ts:140-163` `signalSeries` filters the 6 M-element array by
+   message/signal, sorts, then filters by window: cost is the same for a 1 %
+   window (661 ms) as for the full range (673 ms). No per-signal index, no
+   time index, no level-of-detail cache. With 8 signals each zoom/pan step costs
+   ~0.8-1 s at 100 MiB, and `fetchAllSeries` (`web/js/signals.js:290`) refetches
+   every plotted signal on every view change, pan included. The same full scan
+   is in `nearestSample` (`store.ts:165`, cursors 626 ms), `signalStats`,
+   `signalIntegral` and `frameSignals`.
+5. **Canvas glow rasterization** - `web/js/plot.js:122` `shadowBlur = 4` on
+   every band: 50 ms frames instead of 16.7 ms whenever the plot repaints
+   (zoom, pan, cursor drag), at every trace size and in both modes.
+6. **Per-call full materializations** - `store.ts:132` `presentSignalKeys`
+   builds a 6 M-entry string set on every `/api/signals` (2.2 s);
+   `store.ts:279-355` `traceRows` builds a row object for every frame, sorts and
+   slices 200 for each trace page (1.5 s at 100 MiB); `locateRow` does the same.
+   Both run during import completion and again on later trace navigation.
+7. **ASC line parser** - `asc.ts:46` splits the whole text into a line array;
+   per line `trim`, `toLowerCase`, header split, the `TIMESTAMP` regex
+   (`asc.ts:3`), `rest.split(/\s+/).filter` (`asc.ts:108`), one regex test per
+   payload byte (`asc.ts:173`) and a hex string per frame. 8.5 s for 100 MiB
+   (12 MiB/s) against 60 MiB/s for the spike scanner; the TRC path is ~2x
+   faster end to end.
+8. **UI side, both modes** - fixed 120 ms debounce floor on every zoom/pan
+   (`plot.js:181`); add/remove rebuilds the whole 648-row signal list
+   (`signals.js:232-257`, `renderSignalList`) and refreshes cursor readouts:
+   ~70-90 ms for a removal at 10-100 MiB, independent of the trace in PWA.
+9. **Server, large traces** - first plot of a signal decodes it lazily
+   (`api.py:864` `_ensure_series_cached`): ~0.9-1.1 s per added signal at
+   500 MiB-1 GiB. Zoom/pan stays at ~220-420 ms. During a wheel burst on 1 GiB
+   the page showed main-thread long tasks up to 892 ms (not attributed in this
+   run, see open questions). Import throughput is 7.4-8.2 MB/s
+   (1 GiB in 138 s) with ~1 GB server RSS.
+
+What was checked and is **not** a hotspot: IndexedDB / OPFS round trips (the
+PWA persists only the DBC library and selections in `localStorage`; traces are
+memory only), worker/UI serialization (no worker), JSON payload size of series
+(bounded to ~2 600 points per signal), and the JS cost of `renderPlot` (1-4 ms).
+
+## Prioritized fixes
+
+Gains are estimates derived from the measured phase costs above, not
+measurements of an implemented fix.
+
+| # | Fix | Expected gain | Effort | Risk |
+| --- | --- | --- | --- | --- |
+| 1 | Import in a dedicated Web Worker, reading the `File` by chunks (`importAscFile` / TRC equivalent, the `pwa-500mb` scanner), posting progress, supporting cancel; meanwhile an explicit PWA size guard that refuses traces the engine cannot hold instead of the silent empty 1 GiB import | No main-thread freeze (24 s -> 0 long task at 100 MiB), real progress and cancel, removes the string-length ceiling and the silent 0-frame result | M (guard: S) | M: all queries must then go through the worker (or results transferred back) |
+| 2 | Columnar store: frames in typed arrays (`Float64Array` time, `Uint32Array` id, one payload `Uint8Array` slab), samples decoded lazily per plotted signal into per-signal sorted `Float64Array` t/v (what the server does) | Import -10 s at 100 MiB (no eager decode), heap ~2 GB -> a few hundred MB, makes 500 MiB plausible in a tab; first add of a signal pays one decode pass (~tens of ms per signal at 100 MiB, estimate) | L | M: parity tests (`tests/*.test.ts`) cover decode results, but store API changes everywhere |
+| 3 | Series index and LOD: per-signal sorted arrays + binary search on the window, and a precomputed min/max pyramid for decimation; refetch only on zoom, reuse/extend cached data on pan | Zoom/pan refresh at 100 MiB from ~1 s to the debounce floor (~130-150 ms); cursors/stats/integral from ~600 ms to sub-ms lookups | M (after #2) | L |
+| 4 | Drop `shadowBlur` while interacting (or always, or pre-render the glow once into an offscreen canvas) | Paint 50 ms -> 16.7 ms per frame in both modes, smooth wheel and drag | S | L: visual only |
+| 5 | Cache what import already knows: present signal keys and IDs at ingest, a time-ordered row index for trace pages and `locateRow` | -3.7 s of the 100 MiB import completion, trace paging from 1.5 s to O(page) | S-M | L |
+| 6 | ASC parser without per-byte regex and whole-text split (indexOf-based tokenizer on chunks) | Parse 8.5 s -> ~2 s at 100 MiB (spike throughput 60 MiB/s) | S-M | L: ASC parity tests exist |
+| 7 | UI: shorter or adaptive debounce (fire on wheel end or via `requestAnimationFrame`), incremental signal-list update on toggle | -50-100 ms per zoom/pan in both modes, add/remove ~70 ms -> a few ms of list work | S | L |
+| 8 | Server: optional background decode of the plotted/restored selection after import, and investigate the long tasks seen during a 1 GiB wheel burst | First add at 500 MiB-1 GiB from ~1 s to the 200 ms range (estimate) | S-M | L |
+
+Fixes 1 and 2 are the ones that change the PWA's capacity; 4 and 7 are cheap
+and help both modes immediately; 3 needs 2.
+
+## Reproduce
+
+```bash
+node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t100M.asc --size 100M
+node spikes/pwa-local-engine/build-browser.mjs
+.venv/bin/python scripts/perf/browser_bench.py --mode pwa --trace tmp/perf/t100M.asc
+.venv/bin/python scripts/perf/browser_bench.py --mode server --trace tmp/perf/t100M.asc
+node --expose-gc --max-old-space-size=5000 scripts/perf/pwa_engine_profile.mjs tmp/perf/t100M.asc tmp/perf/perf.dbc
+```
+
+JSON results land in `tmp/perf/results/`. The bench kills the renderer if
+browser + server RSS exceeds `--rss-limit-mb` (default 5 500).
+
+## Limits of this audit
+
+- One run per cell; headless Chromium without GPU; WSL2 with 7.6 GiB RAM (the
+  500 MiB PWA crash is Chromium's own renderer OOM at ~4.8 GB RSS, not the bench
+  watchdog).
+- The hosted URL was not contacted from this environment (no read-only sanity
+  check of the deployed build version); the measured PWA is the local build of
+  `3b6edec` produced by the repository build script.
+- Pan is driven through `setView` (the pointer handler's call), not synthetic
+  pointer events.
+- The synthetic TRC writes extended IDs as 8 hex digits without a suffix; both
+  engines classify those 15 IDs as anomalies (83 958 events), identically.
+
+## Open questions
+
+- Which PWA trace-size target should the browser app commit to (100 MiB, 500 MiB)?
+  It decides whether fix 2 is enough or OPFS/DuckDB-WASM spill is needed.
+- Does a real PCAN-View v1.1 file write extended IDs without the `x` suffix? If
+  so, both TRC readers turn them into anomalies (functional, outside this
+  performance scope).
+- The main-thread long tasks (up to 892 ms) during a wheel burst on 1 GiB in
+  server mode are not explained by `renderPlot` (1-4 ms); a trace with the
+  Performance panel would attribute them.
