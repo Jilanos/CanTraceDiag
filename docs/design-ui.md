@@ -88,8 +88,8 @@ Attribution cyclique aux signaux cochés, dans l'ordre :
 
 Les quatre premiers reprennent le code couleur Tektronix (CH1–CH4), reconnu par
 le public cible. Le swatch d'un signal coché porte une lueur discrète
-(`box-shadow` de sa couleur) ; le tracé canvas porte un `shadowBlur` léger
-(≤ 4 px) de sa couleur de canal.
+(`box-shadow` de sa couleur). Le tracé canvas n'a pas de `shadowBlur` : son
+rendu ajoutait 17 à 33 ms à chaque repaint (audit perf 2026-12).
 
 ## 4. Typographie
 

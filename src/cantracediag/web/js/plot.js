@@ -112,14 +112,13 @@ function drawBand(s, top, bot, g, idx) {
   const ch = `CH${(idx % SERIES_COLORS.length) + 1} `;
   ctx.fillText(`${ch}${s.message}.${s.signal}${unit}${s.downsampled ? " (downsampled)" : ""}`, PAD_L + 4, top + 11);
 
-  // Sample-and-hold step line with a discreet phosphor glow; no interpolation.
+  // Sample-and-hold step line, no interpolation. No canvas glow (shadowBlur):
+  // its rasterization added 17-33 ms to every repaint (perf audit 2026-12).
   ctx.save();
   ctx.beginPath();
   ctx.rect(PAD_L, top, g.plotW, bot - top);
   ctx.clip();
   ctx.strokeStyle = s.color;
-  ctx.shadowColor = s.color;
-  ctx.shadowBlur = 4;
   ctx.lineWidth = 1.4;
   ctx.beginPath();
   let started = false, prevY = 0;

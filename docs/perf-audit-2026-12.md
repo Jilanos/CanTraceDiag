@@ -203,10 +203,53 @@ measurements of an implemented fix.
 Fixes 1 and 2 are the ones that change the PWA's capacity; 4 and 7 are cheap
 and help both modes immediately; 3 needs 2.
 
+## Fixes applied
+
+Owner decisions (2026-12-07): the PWA targets 200 MB ASCII traces; 1 GB is out
+of PWA scope (server mode keeps its 1 GiB qualification); TRC extended IDs are
+out of scope for this round.
+
+Bench protocol for every fix: local PWA build, `browser_bench.py --mode pwa`
+on ASC 10 MiB, 100 MiB and 200 MiB (`--size 200M`, 3.28 M frames), 3 runs per
+size, median shown. Same machine and browser as the audit. "Before" is the
+build just before the fix. Raw JSON stays in `tmp/perf/results/`.
+
+Baseline at `3b6edec` (medians of 3 runs):
+
+| Metric | 10 MiB | 100 MiB | 200 MiB |
+| --- | ---: | ---: | ---: |
+| Import ready | 1.23 s | 14.1 s | 32.5 s |
+| Longest main-thread task | 1 199 ms | 13 914 ms | 31 621 ms |
+| JS heap after import | 158 MB | 1 193 MB | 2 611 MB |
+| Zoom in / zoom out / pan refresh | 235 / 229 / 219 ms | 874 / 873 / 849 ms | 1 591 / 1 607 / 1 577 ms |
+| Wheel burst settle / worst frame | 506 / 67 ms | 1 229 / 717 ms | 2 058 / 1 467 ms |
+| Paint probe frame p50 / p95 | 33.4 / 50.1 ms | 50.0 / 66.7 ms | 83.3 / 100 ms |
+| Add / remove signal (median) | 82 / 61 ms | 185 / 92 ms | 335 / 140 ms |
+
+### Fix 4: canvas glow removed
+
+`web/js/plot.js`: the step line no longer sets `shadowColor` / `shadowBlur`.
+No display-options panel exists, so the glow is off with no toggle.
+
+| Metric | 10 MiB before -> after | 100 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- | --- |
+| Paint probe frame p50 | 33.4 -> 16.7 ms | 50.0 -> 33.3 ms | 83.3 -> 50.0 ms |
+| Paint probe frame p95 | 50.1 -> 33.4 ms | 66.7 -> 33.4 ms | 100 -> 50.1 ms |
+| Wheel burst settle | 506 -> 401 ms | 1 229 -> 1 027 ms | 2 058 -> 1 773 ms |
+| Wheel burst worst frame | 67 -> 67 ms | 717 -> 667 ms | 1 467 -> 1 383 ms |
+| Zoom in refresh | 235 -> 227 ms | 874 -> 869 ms | 1 591 -> 1 569 ms |
+| Remove signal | 61 -> 57 ms | 92 -> 69 ms | 140 -> 103 ms |
+
+Zoom/pan refresh is dominated by the series scan (hotspot 4) and stays
+unchanged within noise. The paint probe at 100-200 MiB stays above 16.7 ms
+with the glow gone; the frame loop then shares the main thread with GC of the
+large heap.
+
 ## Reproduce
 
 ```bash
 node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t100M.asc --size 100M
+node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t200M.asc --size 200M
 node spikes/pwa-local-engine/build-browser.mjs
 .venv/bin/python scripts/perf/browser_bench.py --mode pwa --trace tmp/perf/t100M.asc
 .venv/bin/python scripts/perf/browser_bench.py --mode server --trace tmp/perf/t100M.asc

@@ -8,6 +8,7 @@
  * 1 s (~6 kframes/s), slowly varying physical values, and a few error frames.
  *
  *   node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t100.asc --size 100M
+ *   node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t200.asc --size 200M   (PWA target size)
  *   node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t100.trc --size 100M --format trc
  *
  * The DBC is written next to the trace as perf.dbc (or --dbc). Output stays out
