@@ -200,6 +200,7 @@ function signalRow(sig) {
   const sel = state.selected.find((s) => s.message === sig.message_name && s.signal === sig.signal_name);
   const row = document.createElement("label");
   row.className = "sig";
+  row._sig = sig;
   if (sig.present === false) row.classList.add("absent");
   if (sel) { row.classList.add("on"); row.style.setProperty("--sw", sel.color); }
   const swatch = sel ? `<span class="swatch" style="background:${sel.color}"></span>` : `<span class="swatch"></span>`;
@@ -223,6 +224,24 @@ function signalRow(sig) {
   star.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") toggleFav(e); });
   row.querySelector("input").addEventListener("change", (e) => toggleSignal(sig, e.target.checked));
   return row;
+}
+
+/* Reflect the plotted selection on the rendered rows in place (checkbox,
+ * swatch colour). A toggle changes only these, so the list is not rebuilt,
+ * except under "shown only" where the toggle changes which rows are listed. */
+function syncSignalRows() {
+  if ($("dispOnly").checked) { renderSignalList(); return; }
+  for (const row of $("signalList").querySelectorAll("label.sig")) {
+    const sig = row._sig;
+    if (!sig) continue;
+    const sel = state.selected.find((s) => s.message === sig.message_name && s.signal === sig.signal_name);
+    row.classList.toggle("on", Boolean(sel));
+    if (sel) row.style.setProperty("--sw", sel.color); else row.style.removeProperty("--sw");
+    const swatch = row.querySelector(".swatch");
+    if (swatch) swatch.style.background = sel ? sel.color : "";
+    const box = row.querySelector("input");
+    if (box) box.checked = Boolean(sel);
+  }
 }
 
 function persistSelected() {
@@ -252,7 +271,7 @@ async function toggleSignal(sig, on) {
   }
   persistSelected();
   syncIntegralTarget();
-  renderSignalList();
+  syncSignalRows();
   await refreshCursorReadout();
   renderPlot();
 }

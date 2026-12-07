@@ -245,6 +245,45 @@ unchanged within noise. The paint probe at 100-200 MiB stays above 16.7 ms
 with the glow gone; the frame loop then shares the main thread with GC of the
 large heap.
 
+### Fix 5 and the list part of fix 7: computed once, list updated in place
+
+`src/store.ts`: present signal keys and IDs are tracked during
+`ingestSamples` (message -> signal -> IDs map, no per-sample string), so
+`/api/signals` no longer scans the samples. Trace pages and `locateRow` read
+a time-ordered row index (`Uint32Array` + `Float64Array`) built once after
+ingest: a merge when frames and events are already time-ordered, the former
+stable sort otherwise. A page materializes only its own rows; a time range is
+found by binary search. The `signal` filter reads the ingest map. A parity
+test compares every filter, page and `locateRow` against the former
+sort-and-slice algorithm, on ordered and unordered input.
+`web/js/signals.js`: a signal toggle updates checkbox and swatch of the
+rendered rows in place instead of rebuilding the 648-row list (full rebuild
+kept under "shown only").
+
+Engine phases, Node, ASC 100 MiB (3 runs, median):
+
+| Phase | Before | After |
+| --- | ---: | ---: |
+| `/api/signals` | 1 857 ms | 1 ms |
+| `/api/trace` first page (includes building the index) | 327 ms | 21 ms |
+| Decode + ingest (now also tracks present signals) | 4 657 ms | 4 684 ms |
+
+Browser bench (before = build with fix 4):
+
+| Metric | 10 MiB before -> after | 100 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- | --- |
+| Import ready | 1.42 -> 1.18 s | 13.3 -> 11.6 s | 37.7 -> 26.3 s |
+| Longest main-thread task | 1 369 -> 1 119 ms | 13 095 -> 11 082 ms | 36 169 -> 25 179 ms |
+| Add signal (median) | 69 -> 30 ms | 168 -> 138 ms | 300 -> 255 ms |
+| Remove signal (median) | 57 -> 14 ms | 69 -> 24 ms | 103 -> 49 ms |
+| Zoom in refresh | 227 -> 221 ms | 869 -> 829 ms | 1 569 -> 1 553 ms |
+
+Import times at 200 MiB vary by up to 8 s between runs (before: 29.8 to
+39.7 s; after: 25.8 to 34.2 s). JS heap after import (median): 156 -> 125 MB
+at 10 MiB, 970 -> 1 460 MB at 100 MiB, 2 214 -> 2 074 MB at 200 MiB. The
+100 MiB rise is not attributed: single runs before already spread from 970 to
+1 400 MB, and the index adds about 12 bytes per row (~20 MB at 100 MiB).
+
 ## Reproduce
 
 ```bash

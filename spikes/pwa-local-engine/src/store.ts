@@ -18,6 +18,15 @@ export class LocalTraceStore {
   private frameDbc: (string | null)[] = [];
   private events: NonDataEvent[] = [];
   private samples: DecodedSignalSample[] = [];
+  // Built incrementally at ingest so /api/signals never rescans the samples:
+  // message -> signal -> arbitration ids seen with that signal.
+  private present = new Map<string, Map<string, Set<number>>>();
+  private presentIds = new Set<number>();
+  // Time-ordered index over frames then events (k < frames: frame k, else
+  // event k - frames), built once on the first trace query after ingest.
+  private rowOrder: Uint32Array | null = null;
+  private rowOrderTs: Float64Array | null = null;
+  private rowOrderFinite = true;
 
   clear(): void {
     this.frameSeq = [];
@@ -36,6 +45,9 @@ export class LocalTraceStore {
     this.frameDbc = [];
     this.events = [];
     this.samples = [];
+    this.present = new Map();
+    this.presentIds = new Set();
+    this.invalidateRowOrder();
   }
 
   ingestFrames(frames: RawCanFrame[]): void {
@@ -55,14 +67,29 @@ export class LocalTraceStore {
       this.frameStatus.push(frame.decode_status);
       this.frameDbc.push(frame.dbc_source);
     }
+    this.invalidateRowOrder();
   }
 
   ingestEvents(events: NonDataEvent[]): void {
     for (const event of events) this.events.push(event);
+    this.invalidateRowOrder();
   }
 
   ingestSamples(samples: DecodedSignalSample[]): void {
-    for (const sample of samples) this.samples.push(sample);
+    let lastMessage: string | null = null;
+    let bySignal: Map<string, Set<number>> | undefined;
+    for (const sample of samples) {
+      this.samples.push(sample);
+      this.presentIds.add(sample.arbitration_id);
+      if (sample.message_name !== lastMessage || !bySignal) {
+        lastMessage = sample.message_name;
+        bySignal = this.present.get(lastMessage);
+        if (!bySignal) this.present.set(lastMessage, (bySignal = new Map()));
+      }
+      let ids = bySignal.get(sample.signal_name);
+      if (!ids) bySignal.set(sample.signal_name, (ids = new Set()));
+      ids.add(sample.arbitration_id);
+    }
   }
 
   summary(): Record<string, number | null | Record<string, number> | string[]> {
@@ -130,11 +157,17 @@ export class LocalTraceStore {
   }
 
   presentSignalKeys(): Set<string> {
-    return new Set(this.samples.map((sample) => `${sample.message_name}\u0000${sample.signal_name}\u0000${sample.arbitration_id}`));
+    const keys = new Set<string>();
+    for (const [message, bySignal] of this.present) {
+      for (const [signal, ids] of bySignal) {
+        for (const id of ids) keys.add(`${message}\u0000${signal}\u0000${id}`);
+      }
+    }
+    return keys;
   }
 
   presentArbitrationIds(): Set<number> {
-    return new Set(this.samples.map((sample) => sample.arbitration_id));
+    return new Set(this.presentIds);
   }
 
   signalSeries(
@@ -290,68 +323,13 @@ export class LocalTraceStore {
     eventType?: string;
     signal?: string;
   } = {}): { offset: number; limit: number; total: number; rows: TraceRow[] } {
-    const includeFrames = options.includeFrames ?? true;
-    const includeEvents = options.includeEvents ?? true;
-    const rows: TraceRow[] = [];
-    const signalIds = options.signal
-      ? new Set(this.samples.filter((s) => s.signal_name.toLowerCase().includes(options.signal!.toLowerCase())).map((s) => s.arbitration_id))
-      : null;
-    const wantedId = options.idHex ? normalizeHex(options.idHex) : null;
-    const wantedMessage = options.message?.toLowerCase();
-    const wantedDirection = options.direction?.toLowerCase();
-    const wantedStatus = options.decodeStatus?.toLowerCase();
-    const wantedEvent = options.eventType?.toLowerCase();
-    const hasFrameOnlyFilter = Boolean(wantedId || wantedMessage || wantedDirection || wantedStatus);
-    if (includeFrames && !wantedEvent) {
-      for (let i = 0; i < this.frameTs.length; i += 1) {
-        if (options.start !== undefined && this.frameTs[i] < options.start) continue;
-        if (options.end !== undefined && this.frameTs[i] > options.end) continue;
-        if (signalIds && !signalIds.has(this.frameId[i])) continue;
-        if (wantedId && !normalizeHex(this.frameIdHex[i]).includes(wantedId)) continue;
-        if (wantedMessage && !(this.frameMessage[i] ?? "").toLowerCase().includes(wantedMessage)) continue;
-        if (wantedDirection && this.frameDirection[i].toLowerCase() !== wantedDirection) continue;
-        if (wantedStatus && this.frameStatus[i].toLowerCase() !== wantedStatus) continue;
-        rows.push({
-          timestamp_s: this.frameTs[i],
-          kind: "frame",
-          channel: this.frameChannel[i],
-          id_hex: this.frameIdHex[i],
-          name: this.frameMessage[i],
-          direction: this.frameDirection[i],
-          dlc: this.frameDlc[i],
-          data_hex: this.frameDataHex[i],
-          decode_status: this.frameStatus[i],
-          dbc_source: this.frameDbc[i],
-          event_type: null,
-          detail: null,
-        });
-      }
-    }
-    if (includeEvents && !signalIds && !hasFrameOnlyFilter) {
-      for (const event of this.events) {
-        if (options.start !== undefined && event.timestamp_s < options.start) continue;
-        if (options.end !== undefined && event.timestamp_s > options.end) continue;
-        if (wantedEvent && event.event_type.toLowerCase() !== wantedEvent) continue;
-        rows.push({
-          timestamp_s: event.timestamp_s,
-          kind: "event",
-          channel: event.channel,
-          id_hex: null,
-          name: null,
-          direction: null,
-          dlc: null,
-          data_hex: null,
-          decode_status: null,
-          dbc_source: null,
-          event_type: event.event_type,
-          detail: event.detail,
-        });
-      }
-    }
-    rows.sort((a, b) => a.timestamp_s - b.timestamp_s);
     const offset = options.offset ?? 0;
     const limit = options.limit ?? 200;
-    return { offset, limit, total: rows.length, rows: rows.slice(offset, offset + limit) };
+    const rows: TraceRow[] = [];
+    const total = this.scanRows(options, (k, pos) => {
+      if (pos >= offset && pos < offset + limit) rows.push(this.traceRow(k));
+    }, offset + limit);
+    return { offset, limit, total, rows };
   }
 
   private signalSamples(message: string, signal: string, start?: number, end?: number): DecodedSignalSample[] {
@@ -363,15 +341,170 @@ export class LocalTraceStore {
   }
 
   locateRow(at: number, options: Parameters<LocalTraceStore["traceRows"]>[0] = {}): { index: number | null; offset: number; timestamp_s: number | null } {
-    const rows = this.traceRows({ ...options, offset: 0, limit: Number.MAX_SAFE_INTEGER }).rows;
-    if (!rows.length) return { index: null, offset: 0, timestamp_s: null };
-    let index = 0;
-    for (let i = 1; i < rows.length; i += 1) {
-      const current = Math.abs(rows[i].timestamp_s - at);
-      const best = Math.abs(rows[index].timestamp_s - at);
-      if (current < best) index = i;
+    const ts = this.orderedRows().ts;
+    let index = -1;
+    let bestTs = NaN;
+    this.scanRows(options, (k, pos) => {
+      if (index < 0 || Math.abs(ts[k] - at) < Math.abs(bestTs - at)) {
+        index = pos;
+        bestTs = ts[k];
+      }
+    });
+    if (index < 0) return { index: null, offset: 0, timestamp_s: null };
+    return { index, offset: index, timestamp_s: bestTs };
+  }
+
+  private invalidateRowOrder(): void {
+    this.rowOrder = null;
+    this.rowOrderTs = null;
+  }
+
+  /* Row positions in trace order: the stable timestamp sort of [frames...,
+   * events...] that traceRows used to redo on every call. `ts` is indexed by
+   * row key k (not by position). */
+  private orderedRows(): { order: Uint32Array; ts: Float64Array } {
+    const nFrames = this.frameTs.length;
+    const nEvents = this.events.length;
+    if (!this.rowOrder || !this.rowOrderTs) {
+      const n = nFrames + nEvents;
+      const ts = new Float64Array(n);
+      for (let i = 0; i < nFrames; i += 1) ts[i] = this.frameTs[i];
+      for (let j = 0; j < nEvents; j += 1) ts[nFrames + j] = this.events[j].timestamp_s;
+      let finite = true;
+      for (let k = 0; k < n && finite; k += 1) finite = Number.isFinite(ts[k]);
+      const order = new Uint32Array(n);
+      const frames = sortedRange(ts, 0, nFrames);
+      const events = sortedRange(ts, nFrames, n);
+      if (finite && frames && events) {
+        // Both halves already ordered: a merge that keeps frames before events
+        // on equal timestamps is exactly the stable sort of the concatenation.
+        let i = 0;
+        let j = nFrames;
+        for (let p = 0; p < n; p += 1) {
+          if (j >= n || (i < nFrames && ts[i] <= ts[j])) order[p] = i++;
+          else order[p] = j++;
+        }
+      } else {
+        const keys = Array.from({ length: n }, (_, k) => k);
+        keys.sort((a, b) => ts[a] - ts[b]);
+        order.set(keys);
+      }
+      this.rowOrder = order;
+      this.rowOrderTs = ts;
+      this.rowOrderFinite = finite;
     }
-    return { index, offset: index, timestamp_s: rows[index].timestamp_s };
+    return { order: this.rowOrder, ts: this.rowOrderTs };
+  }
+
+  /* Visit every row matching the trace filters, in trace order, with its
+   * position among the matches. Returns the number of matches. */
+  private scanRows(
+    options: Parameters<LocalTraceStore["traceRows"]>[0] = {},
+    visit: (k: number, pos: number) => void,
+    stopVisitingAt = Infinity,
+  ): number {
+    const { order, ts } = this.orderedRows();
+    const nFrames = this.frameTs.length;
+    const includeFrames = (options.includeFrames ?? true) && !options.eventType;
+    const signalIds = options.signal ? this.idsForSignalFilter(options.signal) : null;
+    const wantedId = options.idHex ? normalizeHex(options.idHex) : null;
+    const wantedMessage = options.message?.toLowerCase();
+    const wantedDirection = options.direction?.toLowerCase();
+    const wantedStatus = options.decodeStatus?.toLowerCase();
+    const wantedEvent = options.eventType?.toLowerCase();
+    const hasFrameOnlyFilter = Boolean(wantedId || wantedMessage || wantedDirection || wantedStatus);
+    const includeEvents = (options.includeEvents ?? true) && !signalIds && !hasFrameOnlyFilter;
+    const start = options.start;
+    const end = options.end;
+    let lo = 0;
+    let hi = order.length;
+    if (this.rowOrderFinite) {
+      // A NaN bound filters nothing in the per-row checks below; keep it so.
+      if (start !== undefined && !Number.isNaN(start)) lo = lowerBound(order, ts, start, lo, hi);
+      if (end !== undefined && !Number.isNaN(end)) hi = upperBound(order, ts, end, lo, hi);
+    }
+    const frameFilter = Boolean(signalIds || hasFrameOnlyFilter);
+    if (includeFrames && includeEvents && this.rowOrderFinite) {
+      // Unfiltered (time range only): every row in [lo, hi) matches.
+      const stop = Math.min(hi, lo + stopVisitingAt);
+      for (let p = lo; p < stop; p += 1) visit(order[p], p - lo);
+      return hi - lo;
+    }
+    const normalizedIds = new Map<string, string>();
+    let pos = 0;
+    for (let p = lo; p < hi; p += 1) {
+      const k = order[p];
+      const t = ts[k];
+      if (start !== undefined && t < start) continue;
+      if (end !== undefined && t > end) continue;
+      if (k < nFrames) {
+        if (!includeFrames) continue;
+        if (frameFilter) {
+          if (signalIds && !signalIds.has(this.frameId[k])) continue;
+          if (wantedId) {
+            const hex = this.frameIdHex[k];
+            let norm = normalizedIds.get(hex);
+            if (norm === undefined) normalizedIds.set(hex, (norm = normalizeHex(hex)));
+            if (!norm.includes(wantedId)) continue;
+          }
+          if (wantedMessage && !(this.frameMessage[k] ?? "").toLowerCase().includes(wantedMessage)) continue;
+          if (wantedDirection && this.frameDirection[k].toLowerCase() !== wantedDirection) continue;
+          if (wantedStatus && this.frameStatus[k].toLowerCase() !== wantedStatus) continue;
+        }
+      } else {
+        if (!includeEvents) continue;
+        if (wantedEvent && this.events[k - nFrames].event_type.toLowerCase() !== wantedEvent) continue;
+      }
+      if (pos < stopVisitingAt) visit(k, pos);
+      pos += 1;
+    }
+    return pos;
+  }
+
+  private idsForSignalFilter(signal: string): Set<number> {
+    const needle = signal.toLowerCase();
+    const ids = new Set<number>();
+    for (const bySignal of this.present.values()) {
+      for (const [name, signalIds] of bySignal) {
+        if (name.toLowerCase().includes(needle)) for (const id of signalIds) ids.add(id);
+      }
+    }
+    return ids;
+  }
+
+  private traceRow(k: number): TraceRow {
+    const nFrames = this.frameTs.length;
+    if (k < nFrames) {
+      return {
+        timestamp_s: this.frameTs[k],
+        kind: "frame",
+        channel: this.frameChannel[k],
+        id_hex: this.frameIdHex[k],
+        name: this.frameMessage[k],
+        direction: this.frameDirection[k],
+        dlc: this.frameDlc[k],
+        data_hex: this.frameDataHex[k],
+        decode_status: this.frameStatus[k],
+        dbc_source: this.frameDbc[k],
+        event_type: null,
+        detail: null,
+      };
+    }
+    const event = this.events[k - nFrames];
+    return {
+      timestamp_s: event.timestamp_s,
+      kind: "event",
+      channel: event.channel,
+      id_hex: null,
+      name: null,
+      direction: null,
+      dlc: null,
+      data_hex: null,
+      decode_status: null,
+      dbc_source: null,
+      event_type: event.event_type,
+      detail: event.detail,
+    };
   }
 
   private frame(i: number): RawCanFrame {
@@ -402,6 +535,32 @@ export class LocalTraceStore {
 
 function normalizeHex(value: string): string {
   return value.trim().replace(/^0x/i, "").replace(/^0+([0-9a-f])/i, "$1").toUpperCase();
+}
+
+/* True when ts[from..to) is non-decreasing. */
+function sortedRange(ts: Float64Array, from: number, to: number): boolean {
+  for (let k = from + 1; k < to; k += 1) if (ts[k] < ts[k - 1]) return false;
+  return true;
+}
+
+/* First position p in [lo, hi) with ts[order[p]] >= value. */
+function lowerBound(order: Uint32Array, ts: Float64Array, value: number, lo: number, hi: number): number {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ts[order[mid]] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/* First position p in [lo, hi) with ts[order[p]] > value. */
+function upperBound(order: Uint32Array, ts: Float64Array, value: number, lo: number, hi: number): number {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ts[order[mid]] <= value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function finiteBounds(values: number[]): { min: number; max: number } | null {
