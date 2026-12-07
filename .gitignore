@@ -45,3 +45,6 @@ CanTraceDiag.local.cmd
 # sources and the product web shell. Keep the source files, not the built site.
 spikes/pwa-local-engine/browser/
 spikes/pwa-local-engine/site/
+
+# Performance bench output (scripts/perf/): generated traces, DBC and JSON results.
+tmp/perf/
