@@ -163,6 +163,12 @@ function reportError`,
     "// Upload with progress (AC8): XHR exposes upload.onprogress; fetch does not.",
     "\n\n/* ---- formatting",
     `// Local PWA import keeps the existing UI progress contract without XHR.
+// There is no transfer to abort: Cancel goes through /api/import-cancel,
+// which stops the engine worker between chunks.
+function abortActiveUpload() {
+  return false;
+}
+
 function uploadWithProgress(url, formData, onProgress, onUploadComplete) {
   return localProductBackend.uploadWithProgress(formData, onProgress, onUploadComplete);
 }
@@ -173,15 +179,19 @@ function uploadWithProgress(url, formData, onProgress, onUploadComplete) {
     source,
     '    const resp = await fetch("/api/export", withToken({',
     '    $("exportDialog").close();',
-    `    const blob = exportLocalProductBlob(payload, localProductBackend);
+    `    const blob = await exportLocalProductBlob(payload, localProductBackend);
     downloadBlob(blob, \`cantracediag_export.\${format === "parquet" ? "parquet" : "csv"}\`);
     $("exportDialog").close();`,
   );
   return `${moduleManifestComment(modules)}
-import { createLocalProductBackend } from "./product-backend.mjs";
+import { createLocalProductBackend, workerEngine } from "./product-backend.mjs";
 import { exportLocalProductBlob } from "./product-backend.mjs";
 
-const localProductBackend = createLocalProductBackend();
+// The engine (parse, decode, store, queries) runs in a dedicated worker so a
+// large import never freezes the page; see src/engine-worker.ts.
+const localProductBackend = createLocalProductBackend({
+  engine: workerEngine(new Worker(new URL("./engine-worker.mjs", import.meta.url), { type: "module" })),
+});
 
 ${source}
 

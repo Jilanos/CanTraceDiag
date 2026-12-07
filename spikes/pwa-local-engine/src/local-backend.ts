@@ -1,5 +1,5 @@
-import { parseAscText, type AscItem } from "./asc.ts";
-import { parseTrcText, type TrcItem } from "./trc.ts";
+import { AscScanner, forEachTextLine, ImportCancelledError, parseAscText, type AscItem } from "./asc.ts";
+import { parseTrcLine, parseTrcText, type TrcItem } from "./trc.ts";
 import { DbcCatalog } from "./dbc.ts";
 import { Decoder } from "./decode.ts";
 import { LocalTraceStore } from "./store.ts";
@@ -15,6 +15,93 @@ export class LocalPwaBackend {
   dbcNames: string[] = [];
 
   async importText(traceText: string, dbcs: { name: string; text: string }[], resolution: Record<number, string> = {}, traceName = ""): Promise<Record<string, unknown>> {
+    const conflicts = this.prepareImport(dbcs, resolution);
+    if (conflicts) return conflicts;
+
+    this.lastJob = { phase: "indexing", progress: 0.2, cancellable: true };
+    const parsed = isTrc(traceName, traceText) ? parseTrcText(traceText) : parseAscText(traceText);
+    const items: Array<AscItem | TrcItem> = [];
+    for (const frame of parsed.frames) items.push({ kind: "frame", frame });
+    for (const event of parsed.events) items.push({ kind: "event", event });
+    this.ingestItems(items, this.decoder(resolution));
+    return this.completeImport();
+  }
+
+  /* Import a trace straight from a File/Blob, chunk by chunk.
+   *
+   * Same result as `importText` on the file's text, but the trace is never
+   * held as one string (no maximum-string-length ceiling), progress is
+   * reported per chunk and per decode slice, and `shouldCancel` is honoured
+   * between chunks and decode slices. Run in a worker (engine-worker.ts) the
+   * page's main thread does none of this work. A cancelled or failed import
+   * leaves the engine empty: the previous trace is purged before reading so
+   * two traces are never held at once. */
+  async importFile(
+    file: Blob,
+    dbcs: { name: string; text: string }[],
+    resolution: Record<number, string> = {},
+    traceName = "",
+    control: ImportControl = {},
+  ): Promise<Record<string, unknown>> {
+    const report = (job: ImportProgress) => {
+      this.lastJob = job;
+      control.onProgress?.(job);
+    };
+    const shouldCancel = control.shouldCancel ?? (() => false);
+    const sizeRejection = localTraceSizeRejection(file.size);
+    if (sizeRejection) throw new Error(sizeRejection);
+    const conflicts = this.prepareImport(dbcs, resolution);
+    if (conflicts) {
+      control.onProgress?.(this.lastJob);
+      return conflicts;
+    }
+    try {
+      const head = await file.slice(0, 64 * 1024).text();
+      const trc = isTrc(traceName, head);
+      const scanner = new AscScanner();
+      // Frames first, then events, as importText builds them: the stable
+      // timestamp sort then breaks frame/event ties the same way.
+      const frameItems: Array<AscItem | TrcItem> = [];
+      const eventItems: Array<AscItem | TrcItem> = [];
+      const totalMb = formatMb(file.size);
+      report({ phase: "indexing", progress: 0.05, cancellable: true, detail: `Reading trace 0% (0 / ${totalMb} MiB)` });
+      await forEachTextLine(file, (line) => {
+        const item = trc ? parseTrcLine(line) : scanner.feed(line);
+        if (!item) return;
+        if (item.kind === "frame") frameItems.push(item);
+        else eventItems.push(item);
+      }, {
+        shouldCancel,
+        chunkSize: control.chunkSize,
+        onProgress: (read, total) => {
+          const fraction = total ? read / total : 1;
+          report({
+            phase: "indexing",
+            progress: Math.min(0.6, 0.05 + 0.55 * fraction),
+            cancellable: true,
+            detail: `Reading trace ${Math.round(fraction * 100)}% (${formatMb(read)} / ${totalMb} MiB)`,
+          });
+        },
+      });
+      for (const item of eventItems) frameItems.push(item);
+      eventItems.length = 0;
+      await this.ingestItemsAsync(frameItems, this.decoder(resolution), report, shouldCancel);
+      if (shouldCancel()) throw new ImportCancelledError();
+      const result = this.completeImport();
+      control.onProgress?.(this.lastJob);
+      return result;
+    } catch (error) {
+      this.purgeTrace();
+      if (error instanceof ImportCancelledError) {
+        report({ phase: "cancelled", progress: 1, cancellable: false, detail: "Import cancelled; no trace is loaded." });
+        throw new ImportCancelledError("Import cancelled; no trace is loaded.");
+      }
+      report({ phase: "failed", progress: 1, cancellable: false, detail: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+  }
+
+  private prepareImport(dbcs: { name: string; text: string }[], resolution: Record<number, string>): Record<string, unknown> | null {
     this.purge();
     this.lastJob = { phase: "loading_dbc", progress: 0.05, cancellable: true };
     this.dbcNames = dbcs.map((dbc) => dbc.name);
@@ -24,19 +111,16 @@ export class LocalPwaBackend {
     const unresolved = Object.keys(this.ambiguousIds)
       .map(Number)
       .filter((id) => resolution[id] === undefined);
-    if (unresolved.length) {
-      this.lastJob = { phase: "awaiting_resolution", progress: 0.95, cancellable: false };
-      return { needs_resolution: true, conflicts: this.conflictPayload() };
-    }
+    if (!unresolved.length) return null;
+    this.lastJob = { phase: "awaiting_resolution", progress: 0.95, cancellable: false };
+    return { needs_resolution: true, conflicts: this.conflictPayload() };
+  }
 
-    this.lastJob = { phase: "indexing", progress: 0.2, cancellable: true };
-    const parsed = isTrc(traceName, traceText) ? parseTrcText(traceText) : parseAscText(traceText);
-    const messageIndex = this.catalog.messageIndex(resolution);
-    const decoder = new Decoder(messageIndex, new Set(Object.keys(this.ambiguousIds).map(Number)));
-    const items: Array<AscItem | TrcItem> = [];
-    for (const frame of parsed.frames) items.push({ kind: "frame", frame });
-    for (const event of parsed.events) items.push({ kind: "event", event });
-    this.ingestItems(items, decoder);
+  private decoder(resolution: Record<number, string>): Decoder {
+    return new Decoder(this.catalog.messageIndex(resolution), new Set(Object.keys(this.ambiguousIds).map(Number)));
+  }
+
+  private completeImport(): Record<string, unknown> {
     this.lastJob = { phase: "complete", progress: 1, cancellable: false };
     return {
       needs_resolution: false,
@@ -187,6 +271,11 @@ export class LocalPwaBackend {
     return this.lastJob;
   }
 
+  /** Drop the loaded trace but keep the DBC catalog and the last job state. */
+  purgeTrace(): void {
+    this.store.clear();
+  }
+
   purge(): void {
     this.store.clear();
     this.catalog = new DbcCatalog();
@@ -213,6 +302,57 @@ export class LocalPwaBackend {
         eventSeq += 1;
       }
     }
+    this.store.ingestFrames(frames);
+    this.store.ingestEvents(events);
+  }
+
+  /* ingestItems in slices: between slices it reports decode progress, yields
+   * to the event loop (so a cancel message can arrive) and checks the cancel
+   * flag. Same frame order, sequence numbers and store calls as ingestItems. */
+  private async ingestItemsAsync(
+    items: Array<AscItem | TrcItem>,
+    decoder: Decoder,
+    report: (job: ImportProgress) => void,
+    shouldCancel: () => boolean,
+  ): Promise<void> {
+    report({ phase: "decoding", progress: 0.6, cancellable: true, detail: "Sorting frames" });
+    await yieldToEventLoop();
+    if (shouldCancel()) throw new ImportCancelledError();
+    items.sort((a, b) => timestamp(a) - timestamp(b));
+    let frameSeq = 0;
+    let eventSeq = 0;
+    const frames: RawCanFrame[] = [];
+    const events: NonDataEvent[] = [];
+    const total = items.length;
+    let sliceStart = now();
+    for (let index = 0; index < total; index += 1) {
+      const item = items[index];
+      if (item.kind === "frame") {
+        const decoded = decoder.decodeFrame({ ...item.frame, seq: frameSeq });
+        frames.push(decoded.frame);
+        this.store.ingestSamples(decoded.samples);
+        frameSeq += 1;
+      } else {
+        events.push({ ...item.event, seq: eventSeq });
+        eventSeq += 1;
+      }
+      if ((index & 4095) === 4095 && now() - sliceStart > 50) {
+        const fraction = (index + 1) / total;
+        report({
+          phase: "decoding",
+          progress: Math.min(0.95, 0.6 + 0.35 * fraction),
+          cancellable: true,
+          detail: `Decoding frames ${Math.round(fraction * 100)}%`,
+        });
+        await yieldToEventLoop();
+        if (shouldCancel()) throw new ImportCancelledError();
+        sliceStart = now();
+      }
+    }
+    items.length = 0;
+    report({ phase: "decoding", progress: 0.96, cancellable: true, detail: "Indexing trace rows" });
+    await yieldToEventLoop();
+    if (shouldCancel()) throw new ImportCancelledError();
     this.store.ingestFrames(frames);
     this.store.ingestEvents(events);
   }
@@ -262,6 +402,44 @@ export function localTraceRejection(name: string): string | null {
     return "MF4 recordings are not supported in the browser app. Open this recording with the CanTraceDiag server (server mode), which imports MF4 and can save it as ASC.";
   }
   return `Unsupported trace format: choose an ${LOCAL_TRACE_SUFFIXES.join(" or ")} file.`;
+}
+
+/* Largest trace the browser engine accepts, in bytes (inclusive).
+ *
+ * The engine holds every frame and every decoded sample in the tab's memory.
+ * The supported size is 200 MB of ASC (owner decision 2026-12-07). Measured
+ * with the worker engine (docs/perf-audit-2026-12.md, "Fixes applied"): peak
+ * renderer RSS 3.1 GB at 200 MiB and 4.2 GB at 300 MiB, while a 500 MiB trace
+ * crashed the renderer out of memory at 4.8 GB. 256 MiB keeps about 1 GB of
+ * that margin. Larger files are refused before any read rather than failing
+ * late or importing nothing. */
+export const MAX_LOCAL_TRACE_BYTES = 256 * 1024 * 1024;
+
+/** Why a trace of this size cannot be imported locally, or null when it can be. */
+export function localTraceSizeRejection(size: number): string | null {
+  if (size <= MAX_LOCAL_TRACE_BYTES) return null;
+  return `This trace is ${formatMb(size)} MiB. The browser app opens traces up to `
+    + `${formatMb(MAX_LOCAL_TRACE_BYTES)} MiB. Open it with the CanTraceDiag server `
+    + "(server mode), which imports ASC traces up to 1 GiB.";
+}
+
+export type ImportControl = {
+  onProgress?: (job: ImportProgress) => void;
+  shouldCancel?: () => boolean;
+  /** Bytes per read; tests use small chunks to cross line boundaries. */
+  chunkSize?: number;
+};
+
+function formatMb(bytes: number): string {
+  return String(Math.round(bytes / (1024 * 1024)));
+}
+
+function now(): number {
+  return globalThis.performance?.now() ?? Date.now();
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function timestamp(item: AscItem | TrcItem): number {

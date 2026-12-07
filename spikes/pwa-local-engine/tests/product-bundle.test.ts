@@ -74,4 +74,25 @@ describe("Static PWA bundle parity", () => {
     assert.ok(!html.includes("/static/js/"), "generated shell still loads FastAPI script tags");
     assert.ok(html.includes("browser/product-app.mjs"), "generated shell does not load the bundle");
   });
+
+  it("defines every upload helper the shell calls", () => {
+    // The upload block is rewritten for the local engine; a helper the shell
+    // still calls but the rewrite dropped is a ReferenceError at click time
+    // (Cancel was dead in the static app this way).
+    const bundle = fs.readFileSync(bundlePath, "utf8");
+    for (const name of ["uploadWithProgress", "abortActiveUpload"]) {
+      assert.ok(bundle.includes(`${name}(`), `bundle never calls ${name}`);
+      assert.ok(bundle.includes(`function ${name}(`), `bundle calls ${name} but does not define it`);
+    }
+  });
+
+  it("starts the engine in a worker and ships the worker module offline", () => {
+    const bundle = fs.readFileSync(bundlePath, "utf8");
+    assert.ok(bundle.includes('new Worker(new URL("./engine-worker.mjs", import.meta.url), { type: "module" })'));
+    assert.ok(fs.existsSync(path.join(siteDir, "browser", "engine-worker.mjs")), "worker module missing from the site");
+    const sw = fs.readFileSync(path.join(siteDir, "sw.js"), "utf8");
+    for (const entry of fs.readdirSync(path.join(siteDir, "browser"))) {
+      assert.ok(sw.includes(`"./browser/${entry}"`), `service worker does not cache browser/${entry}`);
+    }
+  });
 });

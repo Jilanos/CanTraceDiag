@@ -21,7 +21,7 @@ export function parseTrcText(text: string): { frames: RawCanFrame[]; events: Non
   return { frames, events };
 }
 
-function parseTrcLine(line: string): TrcItem | null {
+export function parseTrcLine(line: string): TrcItem | null {
   const stripped = line.trim();
   if (!stripped || stripped.startsWith(";")) return null;
   const match = RECORD.exec(stripped);

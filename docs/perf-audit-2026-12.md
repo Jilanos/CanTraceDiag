@@ -284,6 +284,71 @@ at 10 MiB, 970 -> 1 460 MB at 100 MiB, 2 214 -> 2 074 MB at 200 MiB. The
 100 MiB rise is not attributed: single runs before already spread from 970 to
 1 400 MB, and the index adds about 12 bytes per row (~20 MB at 100 MiB).
 
+### Fix 1: import in a Web Worker, chunked read, size guard
+
+`src/engine-worker.ts` hosts `LocalPwaBackend` in a dedicated module worker;
+the page keeps a thin async proxy (`product-backend.ts`, `workerEngine`) and
+every `/api/*` call becomes a message. `LocalPwaBackend.importFile` reads the
+`File` in 8 MiB slices (`forEachTextLine` in `asc.ts`, the July streaming
+reader generalized), so the trace is never one string. It posts progress per
+chunk ("Reading trace 42% (84 / 200 MiB)") and per decode slice ("Decoding
+frames 36%"), and checks a cancel flag between chunks and every ~50 ms of
+decode. `/api/import-job` is answered on the page from the last progress
+message; `/api/import-cancel` stops the worker. A cancelled or failed import
+leaves the engine empty (the previous trace is purged first so two traces
+never share the heap) and the UI says so. Node tests keep an in-process
+engine; parity tests compare `importFile` with `importText` on every fixture,
+at chunk sizes down to 7 bytes, with CRLF, and through a real
+`MessageChannel`.
+
+Size guard: `MAX_LOCAL_TRACE_BYTES` = 256 MiB, checked on `File.size` before
+any read. Above it the UI shows "This trace is 1024 MiB. The browser app opens
+traces up to 256 MiB. Open it with the CanTraceDiag server (server mode),
+which imports ASC traces up to 1 GiB." Measured to set it (worker engine, one
+run each): 200 MiB peaks at 3.1 GB renderer RSS; 300 MiB imports in 37.0 s and
+peaks at 4.2 GB (zoom refresh 1.65 s); the audit's 500 MiB crashed the
+renderer at 4.8 GB. 256 MiB keeps about 1 GB of that margin over the 200 MB
+target. With the guard, t300M.asc and t1G.asc both end in the message above
+within a second, LED idle, renderer at 139 MB.
+
+Also fixed on the way: the static build's upload rewrite dropped
+`abortActiveUpload`, so Cancel threw a `ReferenceError` in the PWA (it never
+cancelled anything). The rewrite now defines it, and a bundle test checks
+that every upload helper the shell calls is defined. The service worker now
+caches `engine-worker.mjs` and `integral.mjs` (the latter was missing, so the
+offline shell could not load the store); a bundle test checks every
+`browser/*.mjs` is cached.
+
+Browser bench (before = build with fixes 4, 5 and 7; 3 runs, median):
+
+| Metric | 10 MiB before -> after | 100 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- | --- |
+| Import ready | 1.18 -> 1.24 s | 11.6 -> 10.4 s | 26.3 -> 23.4 s |
+| Longest main-thread task during import | 1 119 -> 78 ms | 11 082 -> 70 ms | 25 179 -> 102 ms |
+| Page JS heap after import | 125 -> 3.6 MB | 1 460 -> 3.2 MB | 2 074 -> 3.5 MB |
+| Renderer RSS peak during import | 392 -> 375 MB | 1 880 -> 1 702 MB | 3 414 -> 3 139 MB |
+| Zoom in / zoom out / pan refresh | 221 / 222 / 209 -> 137 / 136 / 136 ms | 829 / 844 / 848 -> 515 / 504 / 510 ms | 1 553 / 1 546 / 1 545 -> 1 055 / 1 053 / 1 049 ms |
+| Wheel burst settle / worst frame | 397 / 67 -> 343 / 17 ms | 1 027 / 667 -> 240 / 33 ms | 1 725 / 1 333 -> 668 / 33 ms |
+| Add / remove signal | 30 / 14 -> 31 / 14 ms | 138 / 24 -> 114 / 23 ms | 255 / 49 -> 211 / 49 ms |
+
+Longest main-thread task per run after the fix: 70, 78, 111 ms at 10 MiB;
+70, 64, 80 ms at 100 MiB; 94, 202, 102 ms at 200 MiB. There is exactly one
+long task per import at every size: the post-import render of the 648-row
+signal list and the layout that `resizeCanvas` forces right after (a CPU
+profile puts it at 67 ms on 10 MiB and 65 ms on 200 MiB). Against the
+target "no main-thread task over 200 ms during a 200 MB import": met in 2 of
+3 runs at 200 MiB (94 and 102 ms), missed by 2 ms in one (202 ms), median
+102 ms. The 202 ms run was not profiled; a likely cause is memory pressure
+(3.5 GB browser RSS on a 7.6 GiB machine), not verified. Making the signal
+list render incremental (fix 7) would shrink this task.
+
+The page JS heap no longer holds the trace: the engine heap lives in the
+worker, which the CDP page heap metric does not see; renderer RSS includes
+it. Zoom/pan got faster because series scans no longer share the page thread
+with the page's GC and paint; the scan itself (hotspot 4) is unchanged and
+still sets the 200 MiB refresh at ~1 s. Import ready is about the same: the
+same parse and decode now run in the worker.
+
 ## Reproduce
 
 ```bash
@@ -291,6 +356,8 @@ node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t100M.asc --size 100M
 node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t200M.asc --size 200M
 node spikes/pwa-local-engine/build-browser.mjs
 .venv/bin/python scripts/perf/browser_bench.py --mode pwa --trace tmp/perf/t100M.asc
+# size guard: a 300 MiB trace (pass --dbc so the shared perf.dbc is not rewritten)
+node scripts/perf/generate_perf_trace.mjs --out tmp/perf/t300M.asc --size 300M --dbc tmp/perf/perf300.dbc
 .venv/bin/python scripts/perf/browser_bench.py --mode server --trace tmp/perf/t100M.asc
 node --expose-gc --max-old-space-size=5000 scripts/perf/pwa_engine_profile.mjs tmp/perf/t100M.asc tmp/perf/perf.dbc
 ```

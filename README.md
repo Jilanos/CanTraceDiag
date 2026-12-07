@@ -393,6 +393,10 @@ Known limits:
 - the static browser PWA does not import BLF or MF4 and does not offer raw ASC
   export (server-backed mode does) -- see
   `spikes/pwa-local-engine/blf-capability-decision-2026-08-28.md`;
+- the static browser PWA supports ASC/TRC traces up to 200 MB and refuses
+  files above 256 MiB before reading them, pointing to server mode; the import
+  runs in a Web Worker with progress and cancel (see
+  `docs/perf-audit-2026-12.md`);
 - no real-time replay;
 - no native Windows package yet;
 - no representative CI performance budget for large traces around 150 MB yet.

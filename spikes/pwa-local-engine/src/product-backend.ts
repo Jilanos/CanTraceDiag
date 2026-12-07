@@ -1,4 +1,5 @@
-import { LocalPwaBackend, localTraceRejection } from "./local-backend.ts";
+import { LocalPwaBackend, localTraceRejection, localTraceSizeRejection } from "./local-backend.ts";
+import type { ImportProgress } from "./types.ts";
 
 type LocalDbc = {
   digest: string;
@@ -8,7 +9,7 @@ type LocalDbc = {
 };
 
 type PendingImport = {
-  traceText: string;
+  trace: Blob;
   traceName: string;
   dbcs: Array<{ name: string; text: string }>;
   digests: string[];
@@ -20,29 +21,159 @@ const LIBRARY_KEY = "ctd.pwa.dbc-library.v1";
  * migrated only where the name matches exactly one library entry. */
 const HISTORY_KEY = "ctd.pwa.last-dbc-selection.v1";
 
-export function createLocalProductBackend(): {
+/* Where the engine runs. The browser build hosts it in a dedicated worker
+ * (engine-worker.ts) so parsing, decoding and queries never block the page;
+ * Node tests run the same LocalPwaBackend in process. Both answer the same
+ * calls asynchronously. */
+export type LocalEngine = {
+  call: (method: string, ...args: unknown[]) => Promise<unknown>;
+  importFile: (
+    file: Blob,
+    dbcs: Array<{ name: string; text: string }>,
+    resolution: Record<number, string>,
+    traceName: string,
+    onProgress: (job: ImportProgress) => void,
+  ) => Promise<Record<string, unknown>>;
+  cancel: () => void;
+};
+
+export function inProcessEngine(backend: LocalPwaBackend): LocalEngine {
+  let cancelRequested = false;
+  return {
+    async call(method, ...args) {
+      const fn = (backend as unknown as Record<string, (...rest: unknown[]) => unknown>)[method];
+      if (typeof fn !== "function") throw new Error(`Unsupported engine call: ${method}`);
+      return fn.apply(backend, args);
+    },
+    async importFile(file, dbcs, resolution, traceName, onProgress) {
+      cancelRequested = false;
+      const result = await backend.importFile(file, dbcs, resolution, traceName, {
+        onProgress,
+        shouldCancel: () => cancelRequested,
+      });
+      backend.traceName = traceName;
+      return result;
+    },
+    cancel() {
+      cancelRequested = true;
+    },
+  };
+}
+
+type WorkerLike = {
+  postMessage: (message: unknown) => void;
+  onmessage: ((event: { data: any }) => void) | null;
+  onerror: ((event: { message?: string }) => void) | null;
+};
+
+export function workerEngine(worker: WorkerLike): LocalEngine {
+  let nextId = 1;
+  const waiting = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
+  let progressListener: ((job: ImportProgress) => void) | null = null;
+  worker.onmessage = (event) => {
+    const message = event.data || {};
+    if (message.type === "progress") {
+      progressListener?.(message.job);
+      return;
+    }
+    const entry = waiting.get(message.id);
+    if (!entry) return;
+    waiting.delete(message.id);
+    if (message.type === "result") {
+      entry.resolve(message.value);
+    } else {
+      const error = new Error(message.message || "Browser engine request failed.");
+      error.name = message.name || "Error";
+      entry.reject(error);
+    }
+  };
+  worker.onerror = (event) => {
+    const error = new Error(`Browser engine stopped: ${event?.message || "worker error"}. Reload the page.`);
+    for (const entry of waiting.values()) entry.reject(error);
+    waiting.clear();
+  };
+  const send = (message: Record<string, unknown>) => new Promise<any>((resolve, reject) => {
+    const id = nextId++;
+    waiting.set(id, { resolve, reject });
+    worker.postMessage({ ...message, id });
+  });
+  return {
+    call: (method, ...args) => send({ type: "call", method, args }),
+    async importFile(file, dbcs, resolution, traceName, onProgress) {
+      progressListener = onProgress;
+      try {
+        return await send({ type: "import", file, dbcs, resolution, traceName });
+      } finally {
+        progressListener = null;
+      }
+    },
+    cancel() {
+      worker.postMessage({ type: "cancel" });
+    },
+  };
+}
+
+export function createLocalProductBackend(options: { engine?: LocalEngine } = {}): {
   api: (path: string, opts?: RequestInit) => Promise<unknown>;
   uploadWithProgress: (
     formData: FormData,
     onProgress: (fraction: number) => void,
     onUploadComplete?: () => void,
   ) => Promise<unknown>;
-  __backend: LocalPwaBackend;
+  engine: LocalEngine;
+  /** In-process engine only (Node tests); undefined when the engine runs in a worker. */
+  __backend: LocalPwaBackend | undefined;
 } {
-  const backend = new LocalPwaBackend();
+  const backend = options.engine ? undefined : new LocalPwaBackend();
+  const engine = options.engine ?? inProcessEngine(backend as LocalPwaBackend);
   let pending: PendingImport | null = null;
+  const IDLE_JOB: ImportProgress = { phase: "idle", progress: 0, cancellable: false };
+  let job: ImportProgress = IDLE_JOB;
+  let importing = false;
+  let cancelPending = false;
+
+  // The UI polls /api/import-job every 500 ms: it is answered here from the
+  // last progress message, without a round trip to a worker busy importing.
+  async function runImport(
+    trace: Blob,
+    dbcs: Array<{ name: string; text: string }>,
+    resolution: Record<number, string>,
+    traceName: string,
+  ): Promise<Record<string, unknown>> {
+    importing = true;
+    job = { phase: "indexing", progress: 0.02, cancellable: true, detail: "Starting import" };
+    try {
+      if (cancelPending) {
+        // Cancelled while the DBC files were read: the engine was not touched.
+        throw new Error("Import cancelled; the previous analysis is unchanged.");
+      }
+      return await engine.importFile(trace, dbcs, resolution, traceName, (next) => { job = next; });
+    } catch (error) {
+      if (job.cancellable) job = { phase: "failed", progress: 1, cancellable: false };
+      throw error;
+    } finally {
+      importing = false;
+      cancelPending = false;
+    }
+  }
 
   async function api(path: string, opts: RequestInit = {}): Promise<unknown> {
     const url = new URL(path, window.location.href);
-    if (url.pathname === "/api/status") return backend.status();
+    if (url.pathname === "/api/status") return engine.call("status");
     if (url.pathname.startsWith("/api/export-asc")) {
       // Server-only capability; the status above advertises no capabilities,
       // so the UI never offers it. Refuse explicitly should anything ask.
       throw new Error("Raw ASC trace export needs the CanTraceDiag server app; the browser app exports selected signals as CSV.");
     }
-    if (url.pathname === "/api/signals") return backend.signals();
-    if (url.pathname === "/api/import-job") return backend.importJob();
-    if (url.pathname === "/api/import-cancel") return { cancelled: false, reason: "Local imports finish synchronously in this MVP adapter." };
+    if (url.pathname === "/api/signals") return engine.call("signals");
+    if (url.pathname === "/api/import-job") return job;
+    if (url.pathname === "/api/import-cancel") {
+      if (!importing) return { cancelled: false, reason: "No cancellable import job." };
+      cancelPending = true;
+      engine.cancel();
+      job = { ...job, phase: "cancelling", cancellable: false, detail: "Cancelling import" };
+      return { cancelled: true };
+    }
     if (url.pathname === "/api/dbc-library") {
       const library = await readLibrary();
       const digests = readHistory(library);
@@ -53,10 +184,11 @@ export function createLocalProductBackend(): {
         last_session: digests.map((digest) => names.get(digest)).filter(Boolean),
       };
     }
-    if (url.pathname === "/api/report") return backend.report();
+    if (url.pathname === "/api/report") return engine.call("report");
     if (url.pathname === "/api/workspace-purge") {
-      backend.purge();
+      await engine.call("purge");
       pending = null;
+      job = IDLE_JOB;
       removeStored(LIBRARY_KEY);
       removeStored(HISTORY_KEY);
       return { purged: true };
@@ -65,8 +197,7 @@ export function createLocalProductBackend(): {
       if (!pending) throw new Error("No load is awaiting DBC conflict resolution.");
       const body = JSON.parse(String(opts.body || "{}"));
       const resolution = parseResolution(body.resolution || {});
-      const result = await backend.importText(pending.traceText, pending.dbcs, resolution, pending.traceName);
-      backend.traceName = pending.traceName;
+      const result = await runImport(pending.trace, pending.dbcs, resolution, pending.traceName);
       if (!result.needs_resolution) {
         writeHistory(pending.digests);
         pending = null;
@@ -74,23 +205,24 @@ export function createLocalProductBackend(): {
       return result;
     }
     if (url.pathname === "/api/series") {
-      return backend.series(required(url, "message"), required(url, "signal"), {
+      return engine.call("series", required(url, "message"), required(url, "signal"), {
         start: numberParam(url, "start"),
         end: numberParam(url, "end"),
         maxPoints: numberParam(url, "max_points"),
       });
     }
     if (url.pathname === "/api/cursor") {
-      const result = backend.cursor(required(url, "message"), required(url, "signal"), Number(required(url, "at")));
+      const result = await engine.call("cursor", required(url, "message"), required(url, "signal"), Number(required(url, "at")));
       if (!result) throw new Error("No sample for that signal.");
       return result;
     }
     if (url.pathname === "/api/cursors") {
       const body = JSON.parse(String(opts.body || "{}"));
-      return backend.cursors(body.signals || [], body.a, body.b);
+      return engine.call("cursors", body.signals || [], body.a, body.b);
     }
     if (url.pathname === "/api/signal-stats") {
-      return backend.signalStats(
+      return engine.call(
+        "signalStats",
         required(url, "message"),
         required(url, "signal"),
         numberParam(url, "start"),
@@ -98,16 +230,17 @@ export function createLocalProductBackend(): {
       );
     }
     if (url.pathname === "/api/signal-integral") {
-      return backend.signalIntegral(
+      return engine.call(
+        "signalIntegral",
         required(url, "message"),
         required(url, "signal"),
         Number(required(url, "a")),
         Number(required(url, "b")),
       );
     }
-    if (url.pathname === "/api/trace") return backend.trace(traceParams(url));
-    if (url.pathname === "/api/trace-locate") return backend.traceLocate(Number(required(url, "at")), traceParams(url));
-    if (url.pathname === "/api/frame-signals") return backend.frameSignals(Number(required(url, "at")), Number(required(url, "id")));
+    if (url.pathname === "/api/trace") return engine.call("trace", traceParams(url));
+    if (url.pathname === "/api/trace-locate") return engine.call("traceLocate", Number(required(url, "at")), traceParams(url));
+    if (url.pathname === "/api/frame-signals") return engine.call("frameSignals", Number(required(url, "at")), Number(required(url, "id")));
     throw new Error(`Unsupported local PWA endpoint: ${url.pathname}`);
   }
 
@@ -121,8 +254,21 @@ export function createLocalProductBackend(): {
     if (!(trace instanceof File)) throw new Error("Trace file must be selected.");
     // The picker's accept filter is advisory -- an operator can still choose
     // "All files" -- so the boundary is enforced here, before any read.
-    const rejection = localTraceRejection(trace.name);
+    const rejection = localTraceRejection(trace.name) ?? localTraceSizeRejection(trace.size);
     if (rejection) throw new Error(rejection);
+    importing = true;
+    cancelPending = false;
+    job = { phase: "loading_dbc", progress: 0.01, cancellable: true, detail: "Reading DBC files" };
+    try {
+      return await importTrace(trace, formData, onUploadComplete);
+    } catch (error) {
+      importing = false;
+      if (job.cancellable) job = { phase: "failed", progress: 1, cancellable: false };
+      throw error;
+    }
+  }
+
+  async function importTrace(trace: File, formData: FormData, onUploadComplete?: () => void): Promise<unknown> {
     const freshDbcs = formData.getAll("dbcs").filter((entry): entry is File => entry instanceof File);
     const libraryDigests = formData.getAll("library").map(String);
     const library = await readLibrary();
@@ -142,11 +288,11 @@ export function createLocalProductBackend(): {
     const dbcs = [...chosen.values()];
     const digests = [...chosen.keys()];
     if (!dbcs.length) throw new Error("Choose at least one DBC file or local library entry.");
-    onProgress(0.35);
-    const traceText = await trace.text();
-    onProgress(0.75);
-    const result = await backend.importText(traceText, dbcs, {}, trace.name);
-    backend.traceName = trace.name;
+    // No transfer phase: hand over to import-job polling right away, which
+    // shows the engine's per-chunk progress and enables cancel.
+    const importRun = runImport(trace, dbcs, {}, trace.name);
+    onUploadComplete?.();
+    const result = await importRun;
     try {
       await saveDbcs(uploadedDbcs);
     } catch (error) {
@@ -154,28 +300,25 @@ export function createLocalProductBackend(): {
     }
     if (result && typeof result === "object" && "needs_resolution" in result && result.needs_resolution) {
       // History only moves once the conflict is resolved (see /api/resolve).
-      pending = { traceText, traceName: trace.name, dbcs, digests };
+      pending = { trace, traceName: trace.name, dbcs, digests };
     } else {
       pending = null;
       writeHistory(digests);
     }
-    onProgress(0.99);
     return result;
   }
 
-  return { api, uploadWithProgress, __backend: backend };
+  return { api, uploadWithProgress, engine, __backend: backend };
 }
 
-export function exportLocalProductBlob(payload: {
+export async function exportLocalProductBlob(payload: {
   signals: Array<{ message: string; signal: string }>;
   scope: string;
   format: string;
   start?: number;
   end?: number;
-}, backendApi: ReturnType<typeof createLocalProductBackend>): Blob {
-  const backend = backendApi.__backend;
-  if (!backend) throw new Error("Local export backend unavailable.");
-  const csv = backend.exportCsv(payload.signals, {
+}, backendApi: ReturnType<typeof createLocalProductBackend>): Promise<Blob> {
+  const csv = await backendApi.engine.call("exportCsv", payload.signals, {
     start: payload.scope === "full" ? undefined : payload.start,
     end: payload.scope === "full" ? undefined : payload.end,
     format: payload.format,

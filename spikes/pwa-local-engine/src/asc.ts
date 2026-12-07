@@ -57,17 +57,59 @@ export function parseAscText(text: string): AscParseResult {
   return { base: scanner.base, frames, events };
 }
 
+/** Raised when a chunked read is stopped by its `shouldCancel` callback. */
+export class ImportCancelledError extends Error {
+  constructor(message = "Import cancelled.") {
+    super(message);
+    this.name = "ImportCancelledError";
+  }
+}
+
+export type ChunkedReadOptions = {
+  chunkSize?: number;
+  /** Called after each chunk with the bytes read so far. */
+  onProgress?: (bytesRead: number, totalBytes: number) => void;
+  /** Checked before each chunk read; true stops the read with ImportCancelledError. */
+  shouldCancel?: () => boolean;
+};
+
+/* Read a text trace chunk by chunk and hand every line (without its line
+ * break) to `onLine`. Only one chunk and one partial line are held at a time,
+ * so the file size is not bounded by the maximum JS string length, and every
+ * chunk read is an await: the caller's event loop can deliver a cancel between
+ * chunks. Line splitting matches `text.split(/\r?\n/)` on the whole text. */
+export async function forEachTextLine(
+  file: Blob,
+  onLine: (line: string) => void,
+  options: ChunkedReadOptions = {},
+): Promise<void> {
+  const chunkSize = options.chunkSize ?? 8 * 1024 * 1024;
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let carry = "";
+  let offset = 0;
+  while (offset < file.size) {
+    if (options.shouldCancel?.()) throw new ImportCancelledError();
+    const next = Math.min(offset + chunkSize, file.size);
+    const buffer = await file.slice(offset, next).arrayBuffer();
+    offset = next;
+    const text = decoder.decode(buffer, { stream: offset < file.size });
+    const lines = (carry + text).split(/\r?\n/);
+    carry = lines.pop() ?? "";
+    for (const line of lines) onLine(line);
+    options.onProgress?.(offset, file.size);
+  }
+  if (options.shouldCancel?.()) throw new ImportCancelledError();
+  carry += decoder.decode();
+  onLine(carry);
+}
+
 export async function importAscFile(
   file: Blob,
   onBatch: (batch: AscItem[]) => void,
   options: { chunkSize?: number; batchSize?: number; onProgress?: (progress: number) => void } = {},
 ): Promise<{ base: "hex" | "dec"; frames: number; events: number }> {
-  const chunkSize = options.chunkSize ?? 8 * 1024 * 1024;
   const batchSize = options.batchSize ?? 25_000;
   const scanner = new AscScanner();
-  const decoder = new TextDecoder("utf-8", { fatal: false });
-  let carry = "";
-  let offset = 0;
   let frames = 0;
   let events = 0;
   let batch: AscItem[] = [];
@@ -77,29 +119,17 @@ export async function importAscFile(
     onBatch(batch);
     batch = [];
   };
-  const handleLine = (line: string) => {
+  await forEachTextLine(file, (line) => {
     const item = scanner.feed(line);
     if (!item) return;
     if (item.kind === "frame") frames += 1;
     else events += 1;
     batch.push(item);
     if (batch.length >= batchSize) flush();
-  };
-
-  while (offset < file.size) {
-    const next = Math.min(offset + chunkSize, file.size);
-    const buffer = await file.slice(offset, next).arrayBuffer();
-    offset = next;
-    const text = decoder.decode(buffer, { stream: offset < file.size });
-    const joined = carry + text;
-    const lines = joined.split(/\r?\n/);
-    carry = lines.pop() ?? "";
-    for (const line of lines) handleLine(line);
-    options.onProgress?.(file.size ? offset / file.size : 1);
-  }
-  const tail = decoder.decode();
-  if (tail) carry += tail;
-  if (carry) handleLine(carry);
+  }, {
+    chunkSize: options.chunkSize,
+    onProgress: (read, total) => options.onProgress?.(total ? read / total : 1),
+  });
   flush();
   return { base: scanner.base, frames, events };
 }
