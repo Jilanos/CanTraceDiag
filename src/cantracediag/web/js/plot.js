@@ -174,10 +174,23 @@ function updateViewHint(g) {
 }
 
 /* ---- plot view control -------------------------------------------------- */
+/* The refetch waits for the gesture to pause. The wait follows the cost of
+ * the last refetch: twice its duration, between 40 ms (wheel and trackpad
+ * events come every ~16 ms, so a continuous gesture still makes one request)
+ * and 120 ms (slow backends keep the former delay). */
+const SERIES_DELAY_MIN_MS = 40;
+const SERIES_DELAY_MAX_MS = 120;
 let viewTimer = null;
+let seriesDelayMs = SERIES_DELAY_MAX_MS;
 function scheduleSeriesRefresh() {
   clearTimeout(viewTimer);
-  viewTimer = setTimeout(async () => { if (await fetchAllSeries()) renderPlot(); }, 120);
+  viewTimer = setTimeout(async () => {
+    const started = performance.now();
+    const fresh = await fetchAllSeries();
+    seriesDelayMs = Math.min(SERIES_DELAY_MAX_MS,
+      Math.max(SERIES_DELAY_MIN_MS, Math.round(2 * (performance.now() - started))));
+    if (fresh) renderPlot();
+  }, seriesDelayMs);
 }
 
 function setView(t0, t1, opts) {

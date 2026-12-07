@@ -532,6 +532,37 @@ part of it. Add signal is unchanged: the first request of a signal still
 decodes its column. In Node the first request of one signal at 200 MiB
 (decode plus index build) took 201 ms before and 195 to 200 ms after.
 
+### Fix 7, debounce part: refetch delay follows the refetch cost
+
+`web/js/plot.js`: the zoom/pan refetch waited a fixed 120 ms after the last
+input. It now waits twice the duration of the last refetch, kept between
+40 ms and 120 ms (first refetch: 120 ms). Wheel and trackpad events come
+about every 16 ms, so a continuous gesture still makes one request at its
+end. A backend whose refetch takes 60 ms or more keeps the former 120 ms.
+The UI code is shared, so both modes run it.
+
+Browser bench, PWA (before = build with fix 3; corrected bench; 3 runs,
+median):
+
+| Metric | 10 MiB before -> after | 100 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- | --- |
+| Zoom in / zoom out / pan refresh | 149 / 151 / 142 -> 72 / 73 / 69 ms | 161 / 162 / 150 -> 79 / 79 / 79 ms | 162 / 163 / 162 -> 85 / 88 / 79 ms |
+| Wheel burst settle / worst frame | 339 / 17 -> 256 / 17 ms | 363 / 33 -> 283 / 33 ms | 388 / 33 -> 326 / 33 ms |
+| Add / remove signal (median) | 30 / 13 -> 30 / 14 ms | 47 / 25 -> 47 / 23 ms | 97 / 49 -> 97 / 49 ms |
+
+Server mode (`b7a2636` before; 3 runs, median):
+
+| Metric | 10 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- |
+| Zoom in / zoom out / pan refresh | 207 / 208 / 195 -> 189 / 189 / 173 ms | 287 / 290 / 277 -> 277 / 291 / 277 ms |
+| Wheel burst settle | 386 -> 389 ms | 505 -> 487 ms |
+
+Against the job target at 200 MiB (zoom/pan step close to the debounce):
+the PWA step is 79 to 88 ms, of which 40 ms is the delay and the rest the
+refetch and two frames of repaint. In server mode the 200 MiB step stays
+near 280 ms: refresh minus the 120 ms delay leaves about 160 ms of
+refetch and paint, so the delay stays at 120 ms. The burst settle includes the 12 x 16 ms of the gesture itself.
+
 ### Server wheel-burst stall at 1 GiB: attributed, not fixed
 
 Reproduced at the current branch (server mode, ASC 1 GiB, 8 signals,
