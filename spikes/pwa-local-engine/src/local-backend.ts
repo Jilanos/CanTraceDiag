@@ -68,7 +68,12 @@ export class LocalPwaBackend {
       const totalMb = formatMb(file.size);
       report({ phase: "indexing", progress: 0.05, cancellable: true, detail: `Reading trace 0% (0 / ${totalMb} MiB)` });
       await forEachTextLine(file, (line) => {
-        const item = trc ? parseTrcLine(line) : scanner.feed(line);
+        if (!trc) {
+          const event = scanner.feedFrames(line, frames);
+          if (event) events.push(event);
+          return;
+        }
+        const item = parseTrcLine(line);
         if (!item) return;
         if (item.kind === "frame") frames.push(item.frame);
         else events.push(item.event);

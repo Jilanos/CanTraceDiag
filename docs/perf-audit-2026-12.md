@@ -420,6 +420,64 @@ runs, worker JS heap 0.9 MB used plus 214 MB typed arrays, against
 1 s). The read and parse phase (hotspot 7, fix 6) is now most of the
 import time.
 
+### Fix 6: ASC data lines read by character codes
+
+In Node the chunked read and line split take 0.4 s of the 7.4 s ASC
+100 MiB read and parse; the rest is the per-line work of
+`AscScanner.feed` (the audit's CPU profile: `parseDataFrame`,
+`parseBody`, `parseIntSafe`): `trim`, `toLowerCase`, the header check, the
+timestamp regex, `split(/\s+/)`, one regex per payload byte, a frame
+object with its hex string per line. `src/asc.ts` now has
+`AscScanner.feedFrames(line, frames)`, which `importFile` calls for ASC.
+A plain data line (`<ts> <channel> <id>[x] Rx|Tx d|r <dlc> <bytes>...`)
+is read once by character codes and written straight into the
+`FrameTable` (`pushFields`: no frame object, no hex string, `id_hex`
+formatted once per id). Any other line, and any data line outside the
+accepted subset (non-decimal channel, id over 8 hex digits, DLC written
+with more than 3 digits, a byte over 255, a character other than space
+or tab between tokens, non-ASCII text, a CR or U+2028/U+2029 anywhere),
+goes through the former `feed` path unchanged. The block-split line
+reader and `importText` are unchanged.
+
+Parity: `tests/asc-fast-path.test.ts` compares every column of the frame
+table, the events, the base and the line count of both paths on every
+ASC fixture, about 50 edge-case lines in hex and decimal base, and 4 000
+randomly mutated lines (seeded). A deliberate bug in the fast path (DLC
+65 accepted, or CR not checked) makes it fail. The fix-2 dump of every
+API answer on the 8 parity traces is byte-identical between `importFile`
+(fast path) and `importText` (former parser), and a hash of every column
+of the 100 MiB perf trace is identical between both paths.
+
+Engine, Node, read and parse into the frame table (3 runs, median):
+ASC 100 MiB 7.4 s -> 1.7 s (the chunked read and line split alone take
+0.4 s). `pwa_engine_profile.mjs` on ASC 200 MiB, one run: read and parse
+15.5 s -> 2.7 s, whole import 16.0 s -> 3.2 s, JS heap after import and
+GC 5 MB -> 5 MB.
+
+Browser bench (before = build with fixes 1, 2, 4, 5 and 7 at `7c67845`;
+3 runs, median):
+
+| Metric | 10 MiB before -> after | 100 MiB before -> after | 200 MiB before -> after |
+| --- | --- | --- | --- |
+| Import ready | 0.85 -> 0.30 s | 7.21 -> 1.65 s | 13.9 -> 3.10 s |
+| Longest main-thread task during import | 61 -> 61 ms | 61 -> 59 ms | 59 -> 60 ms |
+| Renderer RSS peak during import | 203 -> 185 MB | 370 -> 380 MB | 430 -> 471 MB |
+| Worker JS heap after import, used (no forced GC) | 4.0 -> 7.5 MB | 0.9 -> 18.4 MB | 0.9 -> 30.9 MB |
+| Worker typed-array storage after import | 17 -> 13 MB | 107 -> 115 MB | 214 -> 214 MB |
+| Zoom in / zoom out / pan refresh | 150 / 154 / 142 -> 153 / 151 / 142 ms | 133 / 132 / 133 -> 133 / 134 / 133 ms | 135 / 133 / 132 -> 136 / 136 / 135 ms |
+| Add / remove signal (median) | 30 / 13 -> 30 / 13 ms | 63 / 24 -> 47 / 24 ms | 97 / 49 -> 97 / 48 ms |
+
+Navigation does not depend on the parser and stays within noise. The
+worker "used" heap is read without a forced GC: in Node, after `gc()`,
+it is 5 MB with both parsers, so the higher value after the fix is
+garbage of the read not yet collected when the bench samples it, not
+retained data. The renderer RSS peak at 200 MiB rose by 41 MB (3 runs:
+467 to 474 MB after, 430 before); not attributed, possibly the same
+uncollected garbage. Both paths grow the frame table the same way; the
+typed-array storage differences at 10 and 100 MiB are not attributed
+(old column buffers not yet collected is a possible cause, not
+verified).
+
 ## Reproduce
 
 ```bash

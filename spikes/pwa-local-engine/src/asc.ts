@@ -1,3 +1,4 @@
+import type { FrameTable } from "./frames.ts";
 import type { NonDataEvent, RawCanFrame } from "./types.ts";
 
 const TIMESTAMP = /^\s*(\d+(?:\.\d+)?)\s+(.*)$/;
@@ -34,6 +35,167 @@ export class AscScanner {
     const rest = match[2].trim();
     return parseBody(timestamp, rest, this.base);
   }
+
+  /* `feed` for an import that stores frames in a FrameTable: every frame
+   * line is pushed into `frames` and only events are returned. A plain data
+   * frame line takes `pushDataLine`, which reads it by character codes and
+   * allocates nothing but the timestamp text; any other line, or a data
+   * line the fast path does not accept, goes through `feed` unchanged. */
+  feedFrames(rawLine: string, frames: FrameTable): Omit<NonDataEvent, "seq"> | null {
+    if (pushDataLine(rawLine, this.base === "hex" ? 16 : 10, frames)) {
+      this.parsedLines += 1;
+      return null;
+    }
+    const item = this.feed(rawLine);
+    if (!item) return null;
+    if (item.kind === "frame") {
+      frames.push(item.frame);
+      return null;
+    }
+    return item.event;
+  }
+}
+
+const SCRATCH_BYTES = new Uint8Array(64);
+const ONE_CHAR = Array.from({ length: 128 }, (_, code) => String.fromCharCode(code));
+
+/* Hex digit value of a character code, or -1. */
+function hexValue(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  const lower = code | 32;
+  if (lower >= 97 && lower <= 102) return lower - 87;
+  return -1;
+}
+
+/* Fast path for the common ASC data line
+ *   `<ts> <channel> <id>[x] Rx|Tx d|r <dlc> <byte>... [anything]`
+ * Returns true after pushing the frame. Returns false, having pushed
+ * nothing, as soon as the line leaves that shape, so the caller parses it
+ * with the general `feed` path. The accepted subset is chosen so that `feed`
+ * would give the same frame: ASCII only, tokens separated by spaces or tabs,
+ * a decimal channel (so not an ErrorFrame, Status or CANFD line), an id of at
+ * most 8 hex (10 decimal) digits, DLC 0..64, every payload byte read by
+ * `feed` valid and <= 255, and no character the timestamp regex rejects
+ * (CR, U+2028, U+2029) anywhere in the line. */
+function pushDataLine(line: string, base: number, frames: FrameTable): boolean {
+  const n = line.length;
+  let i = 0;
+  let c = 0;
+  while (i < n && ((c = line.charCodeAt(i)) === 32 || c === 9)) i += 1;
+  // Timestamp: digits, optionally a dot and digits.
+  const tsStart = i;
+  while (i < n && (c = line.charCodeAt(i)) >= 48 && c <= 57) i += 1;
+  if (i === tsStart || i === n) return false;
+  if (c === 46) {
+    i += 1;
+    const fracStart = i;
+    while (i < n && (c = line.charCodeAt(i)) >= 48 && c <= 57) i += 1;
+    if (i === fracStart || i === n) return false;
+  }
+  if (c !== 32 && c !== 9) return false;
+  const tsEnd = i;
+
+  // Channel: decimal digits.
+  while (i < n && ((c = line.charCodeAt(i)) === 32 || c === 9)) i += 1;
+  const channelStart = i;
+  while (i < n && (c = line.charCodeAt(i)) >= 48 && c <= 57) i += 1;
+  if (i === channelStart || i === n || (c !== 32 && c !== 9)) return false;
+  const channelEnd = i;
+
+  // Arbitration id: digits of the trace base, then an optional x suffix.
+  while (i < n && ((c = line.charCodeAt(i)) === 32 || c === 9)) i += 1;
+  const idStart = i;
+  let id = 0;
+  while (i < n) {
+    c = line.charCodeAt(i);
+    const digit = base === 16 ? hexValue(c) : (c >= 48 && c <= 57 ? c - 48 : -1);
+    if (digit < 0) break;
+    id = id * base + digit;
+    i += 1;
+  }
+  const idDigits = i - idStart;
+  if (idDigits === 0 || idDigits > (base === 16 ? 8 : 10) || i === n) return false;
+  let extended = false;
+  if (c === 120 || c === 88) {
+    extended = true;
+    i += 1;
+    if (i === n) return false;
+    c = line.charCodeAt(i);
+  }
+  if (c !== 32 && c !== 9) return false;
+
+  // Direction: Rx or Tx.
+  while (i < n && ((c = line.charCodeAt(i)) === 32 || c === 9)) i += 1;
+  if (i + 2 >= n) return false;
+  let direction: string;
+  if (c === 82 && line.charCodeAt(i + 1) === 120) direction = "Rx";
+  else if (c === 84 && line.charCodeAt(i + 1) === 120) direction = "Tx";
+  else return false;
+  i += 2;
+  c = line.charCodeAt(i);
+  if (c !== 32 && c !== 9) return false;
+
+  // Kind: d or r, either case.
+  while (i < n && ((c = line.charCodeAt(i)) === 32 || c === 9)) i += 1;
+  if (i + 1 >= n) return false;
+  const kind = c | 32;
+  if (kind !== 100 && kind !== 114) return false;
+  i += 1;
+  c = line.charCodeAt(i);
+  if (c !== 32 && c !== 9) return false;
+  const remote = kind === 114;
+
+  // DLC: 1 to 3 decimal digits, at most 64.
+  while (i < n && ((c = line.charCodeAt(i)) === 32 || c === 9)) i += 1;
+  const dlcStart = i;
+  let dlc = 0;
+  while (i < n && (c = line.charCodeAt(i)) >= 48 && c <= 57) {
+    dlc = dlc * 10 + (c - 48);
+    i += 1;
+  }
+  if (i === dlcStart || i - dlcStart > 3 || dlc > 64) return false;
+  if (i < n && c !== 32 && c !== 9) return false;
+
+  // Payload: up to `dlc` byte tokens; fewer when the line ends first.
+  let count = 0;
+  while (count < dlc) {
+    while (i < n && ((c = line.charCodeAt(i)) === 32 || c === 9)) i += 1;
+    if (i === n) break;
+    const byteStart = i;
+    let value = 0;
+    while (i < n) {
+      c = line.charCodeAt(i);
+      if (c === 32 || c === 9) break;
+      const digit = base === 16 ? hexValue(c) : (c >= 48 && c <= 57 ? c - 48 : -1);
+      if (digit < 0) return false;
+      value = value * base + digit;
+      if (value > 255) return false;
+      i += 1;
+    }
+    if (i === byteStart) return false;
+    SCRATCH_BYTES[count] = value;
+    count += 1;
+  }
+  // The rest of the line is ignored by `feed`, but a CR, U+2028 or U+2029
+  // anywhere makes its timestamp regex reject the whole line.
+  for (; i < n; i += 1) {
+    c = line.charCodeAt(i);
+    if (c === 13 || c === 0x2028 || c === 0x2029) return false;
+  }
+
+  const channel = channelEnd - channelStart === 1 ? ONE_CHAR[line.charCodeAt(channelStart)] : line.slice(channelStart, channelEnd);
+  frames.pushFields(
+    Number(line.slice(tsStart, tsEnd)),
+    channel,
+    id,
+    extended,
+    direction,
+    remote,
+    dlc,
+    SCRATCH_BYTES,
+    remote ? 0 : count,
+  );
+  return true;
 }
 
 export function parseAscText(text: string): AscParseResult {

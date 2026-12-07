@@ -83,6 +83,56 @@ export class FrameTable {
     this.length = i + 1;
   }
 
+  /* Same row as `push` for a frame read from a trace (no database yet: no
+   * message, no DBC, status no_database), without a frame object: the ASC
+   * fast path calls it once per data line. `bytes[0..byteCount)` is the
+   * payload; `id_hex` is formatted once per (id, extended) pair. */
+  pushFields(
+    timestamp_s: number,
+    channel: string,
+    arbitration_id: number,
+    is_extended_id: boolean,
+    direction: string,
+    is_remote: boolean,
+    dlc: number,
+    bytes: Uint8Array,
+    byteCount: number,
+  ): void {
+    const i = this.length;
+    if (i === this.ts.length) this.grow(Math.max(1024, i * 2));
+    if (this.payloadLength + byteCount > this.payload.length) {
+      const next = new Uint8Array(Math.max(8192, (this.payloadLength + byteCount) * 2));
+      next.set(this.payload.subarray(0, this.payloadLength));
+      this.payload = next;
+    }
+    this.ts[i] = timestamp_s;
+    this.id[i] = arbitration_id;
+    this.flags[i] = (is_extended_id ? FLAG_EXTENDED : 0) | (is_remote ? FLAG_REMOTE : 0);
+    this.dlc[i] = dlc;
+    this.status[i] = STATUS_NO_DATABASE;
+    this.channel[i] = this.channels.intern(channel);
+    this.direction[i] = this.directions.intern(direction);
+    const hexCodes = is_extended_id ? this.extendedIdHexCodes : this.standardIdHexCodes;
+    let hexCode = hexCodes.get(arbitration_id);
+    if (hexCode === undefined) {
+      hexCode = this.idHexes.intern(arbitration_id.toString(16).toUpperCase().padStart(is_extended_id ? 8 : 3, "0"));
+      hexCodes.set(arbitration_id, hexCode);
+    }
+    this.idHex[i] = hexCode;
+    this.message[i] = -1;
+    this.dbc[i] = -1;
+    this.dataOffset[i] = this.payloadLength;
+    this.dataLength[i] = byteCount;
+    const payload = this.payload;
+    let offset = this.payloadLength;
+    for (let k = 0; k < byteCount; k += 1) payload[offset++] = bytes[k];
+    this.payloadLength = offset;
+    this.length = i + 1;
+  }
+
+  private standardIdHexCodes = new Map<number, number>();
+  private extendedIdHexCodes = new Map<number, number>();
+
   data(i: number): Uint8Array {
     const offset = this.dataOffset[i];
     return this.payload.subarray(offset, offset + this.dataLength[i]);
